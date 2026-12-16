@@ -25,6 +25,7 @@ def write_results_to_s3(
     word_bounding_boxes: list,
     structured_data: list,
     document_info_dict: dict,
+    pages_needing_ocr: list | None = None,
 ) -> str:
     """
     Write per-page results to S3 in parallel and return the manifest key.
@@ -80,6 +81,8 @@ def write_results_to_s3(
         "page_keys": page_keys,
         "prefix": prefix,
     }
+    if pages_needing_ocr is not None:
+        manifest["pages_needing_ocr"] = pages_needing_ocr
     manifest_key = f"{prefix}/manifest.json"
     s3_client.put_object(
         Bucket=output_bucket,
