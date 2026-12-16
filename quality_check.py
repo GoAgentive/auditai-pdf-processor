@@ -32,12 +32,15 @@ OCR_REASON_GARBLED_TEXT = "garbled_text"
 OCR_REASON_MARKDOWN_DROPPED_TEXT = "markdown_dropped_text"
 
 # Unread-ink check for sparse pages the raster check does not settle: render
-# the page (longest side this many pixels), blank out the embedded words and
+# the page (longest side this many pixels), blank out the embedded words,
+# keep only the ink inside raster images and filled glyph-like vector paths
+# (stroked lines, filled rectangles and thin rules are dropped: table rules,
+# empty forms and shaded rows are digital layout, not unread text), then
 # count pairs of adjoining rows that each hold 6+ separate ink runs — the
 # signature of printed lines. A full scan or outlined (vector) page scores
 # ~90-100; a half-page pasted scan ~25; a drawn or pasted signature, a logo,
-# a chart, a border or a solid cover 0-11. Measured on synthetic pages built
-# from the Skia fixtures (tests/test_page_flags.py).
+# a chart, a border, a solid cover, a ruled schedule or an empty ruled grid
+# 0-11. Measured on synthetic pages (tests/test_page_flags.py).
 UNREAD_INK_RENDER_SIDE = 512
 MIN_UNREAD_TEXT_ROW_PAIRS = 20
 # Rendering decodes every source image at full resolution; past this many
@@ -288,19 +291,39 @@ def _has_unread_text_ink(page: fitz.Page) -> bool:
 
     Catches what the raster check leaves: text drawn as vector outlines, and
     scans pasted smaller than half the page. Blank pages, solid covers,
-    borders, logos, charts and signatures score far below the threshold.
+    borders, logos, charts, signatures and ruled tables/forms score far below
+    the threshold.
     """
-    if sum(image["width"] * image["height"] for image in page.get_image_info()) > MAX_RENDER_SOURCE_PIXELS:
+    images = page.get_image_info()
+    if sum(image["width"] * image["height"] for image in images) > MAX_RENDER_SOURCE_PIXELS:
         return True
     rotation = page.rotation_matrix
     scale = min(1, UNREAD_INK_RENDER_SIDE / max(page.rect.width, page.rect.height))
     matrix = fitz.Matrix(scale, scale)
-    sample = page.get_pixmap(matrix=matrix, colorspace=fitz.csGRAY, alpha=False, annots=False)
+    rendered = page.get_pixmap(matrix=matrix, colorspace=fitz.csGRAY, alpha=False, annots=False)
     for word in page.get_text("words"):
         box = fitz.Rect(word[:4]) * rotation * matrix
-        mask = (box + (-1, -1, 1, 1)).irect & sample.irect
+        mask = (box + (-1, -1, 1, 1)).irect & rendered.irect
         if not mask.is_empty:
-            sample.set_rect(mask, (255,))
+            rendered.set_rect(mask, (255,))
+
+    # Keep only ink that can be unread text: raster images, and filled
+    # vector paths that are not just rectangles or thin rules (outlined
+    # glyphs). Everything else (stroked rules, cell borders, form boxes,
+    # shading) stays white.
+    sample = fitz.Pixmap(fitz.csGRAY, rendered.irect, False)
+    sample.clear_with(255)
+    regions = [fitz.Rect(image["bbox"]) for image in images]
+    for path in page.get_drawings():
+        if path.get("fill") is None or all(item[0] == "re" for item in path["items"]):
+            continue
+        if min(path["rect"].width, path["rect"].height) <= 2:
+            continue
+        regions.append(path["rect"])
+    for region in regions:
+        box = ((region * rotation * matrix) + (-1, -1, 1, 1)).irect & rendered.irect
+        if not box.is_empty:
+            sample.copy(rendered, box)
 
     samples = sample.samples
     pairs = 0

@@ -262,6 +262,64 @@ def test_sparse_digital_pages_flag_nothing(tmp_path, run):
     assert "John Smith" in result["structured_data"][3]["text"]
 
 
+def add_ruled_schedule(doc):
+    """A fully digital 6-column fixed-asset schedule: 42 words, ruled cells."""
+    page = _new_page(doc)
+    cols = [40, 150, 230, 310, 390, 470, 555]
+    rows = [r.split() for r in (
+        "Asset Cost Additions Disposals Depreciation NBV", "Land 100 0 0 0 100",
+        "Building 500 20 0 25 495", "Vehicles 80 10 5 16 69", "Equipment 60 4 2 12 50",
+        "Furniture 30 0 0 3 27", "Total 770 34 7 56 741")]
+    for x in cols:
+        page.draw_line((x, 100), (x, 100 + 24 * len(rows)))
+    for r in range(len(rows) + 1):
+        page.draw_line((40, 100 + 24 * r), (555, 100 + 24 * r))
+    for r, row in enumerate(rows):
+        for c, text in enumerate(row):
+            page.insert_text((cols[c] + 4, 117 + 24 * r), text, fontsize=9)
+
+
+def add_empty_ruled_grid(doc):
+    """An empty lead-schedule grid of stroked lines with a one-line title."""
+    page = _new_page(doc)
+    for x in range(40, 560, 40):
+        page.draw_line((x, 80), (x, 760))
+    for y in range(80, 770, 20):
+        page.draw_line((40, y), (560, y))
+    page.insert_text((40, 60), "Lead schedule")
+
+
+def add_thin_rect_grid(doc):
+    """The same grid drawn as thin filled rectangles, as some generators do."""
+    page = _new_page(doc)
+    for x in range(40, 560, 40):
+        page.draw_rect(fitz.Rect(x, 80, x + 0.8, 760), color=None, fill=(0, 0, 0))
+    for y in range(80, 770, 20):
+        page.draw_rect(fitz.Rect(40, y, 560, y + 0.8), color=None, fill=(0, 0, 0))
+
+
+def add_blank_form(doc):
+    """Rows of empty stroked answer boxes and alternate shaded rows."""
+    page = _new_page(doc)
+    for r in range(25):
+        if r % 2:
+            page.draw_rect(fitz.Rect(40, 100 + r * 25, 560, 125 + r * 25), color=None, fill=(0.85, 0.85, 0.85))
+        for c in range(8):
+            page.draw_rect(fitz.Rect(50 + c * 60, 103 + r * 25, 100 + c * 60, 121 + r * 25), color=(0, 0, 0))
+
+
+@pytest.mark.parametrize("builder", [add_ruled_schedule, add_empty_ruled_grid, add_thin_rect_grid, add_blank_form],
+                         ids=lambda b: b.__name__[4:])
+def test_ruled_digital_pages_flag_nothing(tmp_path, run, builder):
+    """Vector rules and boxes are layout, not unread text (they scored 85-336
+    row pairs against a threshold of 20 before ink was limited to images and
+    glyph-like fills)."""
+    pdf = build(tmp_path, "ruled.pdf", add_digital, builder)
+    result, _ = run(pdf)
+    assert result["success"] is True
+    assert flags(result) == {}
+
+
 def test_a_short_digital_only_pdf_is_returned_not_failed(tmp_path, run):
     """Master refused anything under 75 words/page or 10 words in total."""
     path = tmp_path / "short.pdf"
