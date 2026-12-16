@@ -1,0 +1,23 @@
+README.md
+  s_63621ef189c48f::t_f1c15abaac5b78 85-86
+quality_check.py
+  s_63621ef189c48f::t_fe5e135d354414 14,136-137,140-235,256,262-263,265,267,269-270,289-291,395-398,407-408,410-413,416-418,420-434,436-464,468-490
+tests/test_page_flags.py
+  s_63621ef189c48f::t_0bd9a4006d3bf0 15,477-655
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c6f4ea562fe11853637bd1a435c23b4b65c109a4",
+  "prompts": {},
+  "sessions": {
+    "s_63621ef189c48f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7b002b49-7ed6-4435-b592-f54f76bd38d5",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Nathan-Agentive <Nathan@goagentive.com>"
+    }
+  }
+}
