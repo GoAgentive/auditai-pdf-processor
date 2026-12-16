@@ -528,6 +528,39 @@ def test_a_scan_on_grey_or_uneven_paper_is_flagged(tmp_path, run, paper):
     assert flags(result) == {2: "scanned_image"}
 
 
+def _faint_letter_scan(paper, ink, dpi):
+    """A full page of 10 pt text scanned at `dpi`, its levels squeezed into
+    ink..paper (a faded fax or photocopy on off-white paper)."""
+    with fitz.open() as source:
+        sheet = source.new_page(width=612, height=792)
+        sheet.insert_text((72, 70), "ACME SUPPLY CO.   STATEMENT", fontsize=16)
+        sheet.insert_textbox(fitz.Rect(72, 90, 540, 720), " ".join(
+            ["Statement of account for the period ended December 31 2025 invoice number amount due",
+             "payment terms net thirty remittance address customer reference balance forward"] * 16), fontsize=10)
+        scan = sheet.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY)
+    table = bytes(round(ink + (paper - ink) * v / 255) for v in range(256))
+    width, height, stride = scan.width, scan.height, scan.stride
+    out = bytearray(width * height)
+    for y in range(height):
+        out[y * width:(y + 1) * width] = scan.samples[y * stride:y * stride + width].translate(table)
+    return fitz.Pixmap(fitz.csGRAY, width, height, bytes(out), False)
+
+
+@pytest.mark.parametrize("dpi", [150, 300])
+@pytest.mark.parametrize("paper,ink", [(228, 200), (232, 205), (240, 210), (240, 215)])
+def test_a_faint_scan_on_off_white_paper_is_flagged(tmp_path, run, paper, ink, dpi):
+    """The absolute test (paper >= 224, ink <= 223) flags these; thin
+    anti-aliased strokes in the downscaled sample sit less than 24 levels
+    under their tile's paper, so the relative test alone missed them."""
+    def builder(doc):
+        page = doc.new_page(width=612, height=792)
+        page.insert_image(page.rect, pixmap=_faint_letter_scan(paper, ink, dpi))
+
+    pdf = build(tmp_path, "faint.pdf", add_digital, builder)
+    result, _ = run(pdf)
+    assert flags(result) == {2: "scanned_image"}
+
+
 def _text_image(lines, size, box, dpi=300):
     """A picture of `lines` of text at `size` pt, as pasted into box."""
     with fitz.open() as source:
@@ -568,24 +601,30 @@ def add_pasted_table_with_words(doc):
     page.insert_textbox(fitz.Rect(50, 600, 560, 780), " ".join(f"word{i}" for i in range(40)), fontsize=10)
 
 
-def add_quarter_page_scan(doc):
-    """A 200 dpi scan of 12 lines of 10 pt text shrunk to a quarter page."""
+def add_quarter_page_scan(doc, dpi=200):
+    """A scan of 12 lines of 10 pt text shrunk to a quarter page."""
     with fitz.open() as source:
         sheet = source.new_page(width=612, height=792)
         sheet.insert_textbox(fitz.Rect(50, 50, 562, 742),
                              "\n".join(f"Line {i} amount {i * 13}.00" for i in range(12)), fontsize=10)
-        scan = sheet.get_pixmap(dpi=200, colorspace=fitz.csGRAY)
+        scan = sheet.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY)
     page = doc.new_page(width=612, height=792)
     page.insert_image(fitz.Rect(0, 0, 306, 396), pixmap=scan)
 
 
+def add_quarter_page_scan_300dpi(doc):
+    """8.4M source pixels: over the per-image budget, so flagged unrendered."""
+    add_quarter_page_scan(doc, dpi=300)
+
+
 @pytest.mark.parametrize("builder", [add_pasted_two_lines, add_pasted_three_lines, add_pasted_small_table,
-                                     add_quarter_page_scan],
+                                     add_quarter_page_scan, add_quarter_page_scan_300dpi],
                          ids=lambda b: b.__name__[4:])
 def test_a_small_pasted_image_of_text_is_flagged(tmp_path, run, builder):
     """At the whole-page render a few lines in a small image made too few
     ink rows for MIN_UNREAD_TEXT_ROW_PAIRS; the image is now also rendered
-    on its own and its lines of print counted."""
+    on its own and its lines of print counted (or, past the per-image
+    source-pixel budget, the page is flagged without rendering it again)."""
     pdf = build(tmp_path, "pasted.pdf", add_digital, builder)
     result, _ = run(pdf)
     assert flags(result) == {2: "no_text_layer"}
