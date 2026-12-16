@@ -1,0 +1,31 @@
+tests/test_page_flags.py
+  s_63621ef189c48f::t_57d3b47b3165c9 361-423,425-426
+quality_check.py
+  s_63621ef189c48f::t_c446c376ece440 54-56
+  s_63621ef189c48f::t_1634e76840039f 348-349,351-357,360,362-408,415
+  s_a0fbb8bab85b91::t_0dfdcda91b5b4a 328
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7a630dc8dfa249dc969e52eaf2b3ef38631091a0",
+  "prompts": {},
+  "sessions": {
+    "s_63621ef189c48f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7b002b49-7ed6-4435-b592-f54f76bd38d5",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Nathan-Agentive <Nathan@goagentive.com>"
+    },
+    "s_a0fbb8bab85b91": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "agent-a63a9543edfd87724",
+        "model": "unknown"
+      },
+      "human_author": "Nathan-Agentive <Nathan@goagentive.com>"
+    }
+  }
+}
