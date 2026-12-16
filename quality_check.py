@@ -34,8 +34,9 @@ OCR_REASON_MARKDOWN_DROPPED_TEXT = "markdown_dropped_text"
 # Unread-ink check for sparse pages the raster check does not settle: render
 # the page (longest side this many pixels), blank out the embedded words,
 # keep only the ink inside raster images and filled glyph-like vector paths
-# (stroked lines, filled rectangles and thin rules are dropped: table rules,
-# empty forms and shaded rows are digital layout, not unread text), then
+# (stroked lines, rectangle-like fills, thin rules and fills taller than a
+# headline glyph are dropped: table rules, empty forms, shaded rows, rounded
+# panels and seals are digital layout, not unread text), then
 # count pairs of adjoining rows that each hold 6+ separate ink runs — the
 # signature of printed lines. A full scan or outlined (vector) page scores
 # ~90-100; a half-page pasted scan ~25; a drawn or pasted signature, a logo,
@@ -43,6 +44,13 @@ OCR_REASON_MARKDOWN_DROPPED_TEXT = "markdown_dropped_text"
 # 0-11. Measured on synthetic pages (tests/test_page_flags.py).
 UNREAD_INK_RENDER_SIDE = 512
 MIN_UNREAD_TEXT_ROW_PAIRS = 20
+# A filled path only counts as possible outlined text when its box is at
+# most this tall: outlined glyphs measure 6pt (8pt text) to 36pt (48pt
+# headline); panels, seals and chart shapes are taller.
+MAX_GLYPH_PATH_HEIGHT = 40
+# A straight-edged filled path covering at least this share of its box is
+# a rectangle-like shape (shading, rule, panel), not a glyph.
+RECT_LIKE_FILL_RATIO = 0.85
 # Rendering decodes every source image at full resolution; past this many
 # source pixels, don't render — treat the page as needing OCR.
 MAX_RENDER_SOURCE_PIXELS = 20_000_000
@@ -314,12 +322,7 @@ def _has_unread_text_ink(page: fitz.Page) -> bool:
     sample = fitz.Pixmap(fitz.csGRAY, rendered.irect, False)
     sample.clear_with(255)
     regions = [fitz.Rect(image["bbox"]) for image in images]
-    for path in page.get_drawings():
-        if path.get("fill") is None or all(item[0] == "re" for item in path["items"]):
-            continue
-        if min(path["rect"].width, path["rect"].height) <= 2:
-            continue
-        regions.append(path["rect"])
+    regions += [path["rect"] for path in page.get_drawings() if _is_glyph_like(path)]
     for region in regions:
         box = ((region * rotation * matrix) + (-1, -1, 1, 1)).irect & rendered.irect
         if not box.is_empty:
@@ -337,6 +340,34 @@ def _has_unread_text_ink(page: fitz.Page) -> bool:
                 return True
         previous_row_has_ink_runs = has_ink_runs
     return False
+
+
+def _is_glyph_like(path: dict) -> bool:
+    """A filled vector path that could be outlined text.
+
+    Excluded: unfilled (stroked) paths; rectangles, quads and closed
+    polygons that fill most of their box (cell shading, rules, panels);
+    thin rules; and anything taller than a 48pt headline glyph (rounded
+    background panels, seals, chart wedges and circles).
+    """
+    if path.get("fill") is None:
+        return False
+    rect = path["rect"]
+    if rect.height > MAX_GLYPH_PATH_HEIGHT or min(rect.width, rect.height) <= 2:
+        return False
+    return not _is_rect_like(path)
+
+
+def _is_rect_like(path: dict) -> bool:
+    items = path["items"]
+    if any(item[0] in ("re", "qu") for item in items):
+        return True
+    if any(item[0] != "l" for item in items):
+        return False  # has curves
+    polygon = [items[0][1]] + [item[2] for item in items]
+    area = abs(sum(a.x * b.y - b.x * a.y for a, b in zip(polygon, polygon[1:]))) / 2
+    box = path["rect"].get_area()
+    return box > 0 and area / box >= RECT_LIKE_FILL_RATIO
 
 
 def _is_garbled(word_texts: List[str]) -> bool:

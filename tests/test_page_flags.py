@@ -9,6 +9,7 @@ Each test builds its PDF from the Skia delivery-note fixtures and runs
 """
 
 import json
+import math
 import os
 import pathlib
 import shutil
@@ -308,12 +309,62 @@ def add_blank_form(doc):
             page.draw_rect(fitz.Rect(50 + c * 60, 103 + r * 25, 100 + c * 60, 121 + r * 25), color=(0, 0, 0))
 
 
-@pytest.mark.parametrize("builder", [add_ruled_schedule, add_empty_ruled_grid, add_thin_rect_grid, add_blank_form],
+SCHEDULE_COLS = [40, 200, 300, 400, 500, 572]
+
+
+def add_polyline_shaded_schedule(doc):
+    """Alternate-row shading drawn as closed filled polylines, not rects."""
+    page = _new_page(doc)
+    for r in range(14):
+        if r % 2:
+            y0, y1 = 100 + r * 22, 122 + r * 22
+            page.draw_polyline([(40, y0), (572, y0), (572, y1), (40, y1), (40, y0)],
+                               color=None, fill=(0.88, 0.88, 0.88), closePath=True)
+    for x in SCHEDULE_COLS:
+        page.draw_line((x, 100), (x, 408))
+    for r in range(15):
+        page.draw_line((40, 100 + r * 22), (572, 100 + r * 22))
+    for r, label in enumerate(["Cash", "AR", "Inventory", "Prepaids", "PPE", "AP"]):
+        page.insert_text((44, 116 + r * 22), label)
+        page.insert_text((304, 116 + r * 22), f"{(r + 1) * 1000:,}")
+
+
+def add_rounded_panel_schedule(doc):
+    """A ruled schedule on a rounded-corner filled background panel."""
+    page = _new_page(doc)
+    page.draw_rect(fitz.Rect(40, 90, 572, 460), color=None, fill=(0.93, 0.95, 1), radius=0.05)
+    for x in SCHEDULE_COLS:
+        page.draw_line((x, 110), (x, 440))
+    for r in range(16):
+        page.draw_line((50, 110 + r * 22), (562, 110 + r * 22))
+    for r, label in enumerate(["Revenue", "COGS", "Gross", "Opex", "EBIT", "Tax", "Net"]):
+        page.insert_text((54, 126 + r * 22), label)
+        page.insert_text((304, 126 + r * 22), f"{(r + 1) * 900:,}")
+
+
+def add_vector_seal(doc):
+    """A filled vector seal (circles and 24 alternating wedges) with 7 words."""
+    page = _new_page(doc)
+    center = fitz.Point(306, 300)
+    page.draw_circle(center, 90, color=(0.1, 0.2, 0.5), fill=(0.1, 0.2, 0.5))
+    page.draw_circle(center, 80, color=(1, 1, 1), fill=(1, 1, 1), width=0)
+    shape = page.new_shape()
+    for k in range(24):
+        angle = 2 * math.pi * k / 24
+        shape.draw_sector(center, fitz.Point(center.x + 75 * math.cos(angle), center.y + 75 * math.sin(angle)), 7.5)
+        shape.finish(fill=(0.1, 0.2, 0.5) if k % 2 else (0.8, 0.7, 0.2), color=None)
+    shape.commit()
+    page.draw_circle(center, 30, color=(0.1, 0.2, 0.5), fill=(0.1, 0.2, 0.5))
+    page.insert_text((200, 430), "Approved by the Board of Directors 2025")
+
+
+@pytest.mark.parametrize("builder", [add_ruled_schedule, add_empty_ruled_grid, add_thin_rect_grid, add_blank_form,
+                                     add_polyline_shaded_schedule, add_rounded_panel_schedule, add_vector_seal],
                          ids=lambda b: b.__name__[4:])
 def test_ruled_digital_pages_flag_nothing(tmp_path, run, builder):
-    """Vector rules and boxes are layout, not unread text (they scored 85-336
-    row pairs against a threshold of 20 before ink was limited to images and
-    glyph-like fills)."""
+    """Vector rules, boxes, shading, panels and seals are layout, not unread
+    text. Before ink was limited to images and glyph-sized, non-rectangular
+    fills they scored 67-336 row pairs against a threshold of 20."""
     pdf = build(tmp_path, "ruled.pdf", add_digital, builder)
     result, _ = run(pdf)
     assert result["success"] is True
@@ -340,6 +391,22 @@ def test_outlined_text_and_small_scan_with_caption(tmp_path, run):
     assert result["success"] is True
     assert flags(result) == {2: "no_text_layer", 3: "sparse_text"}
     assert "Attachment B" in result["structured_data"][2]["text"]
+
+
+@pytest.mark.parametrize("size", [8, 10, 12, 36, 48])
+def test_outlined_text_is_flagged_at_body_and_headline_sizes(tmp_path, run, size):
+    with fitz.open() as source:
+        page = source.new_page()
+        y = 80
+        while y < page.rect.height - 60:
+            page.insert_text((40, y), "Invoice total due 4,321.00" if size < 30 else "Annual Report", fontsize=size)
+            y += size * 1.6
+        svg = page.get_svg_image(text_as_path=True)
+    path = tmp_path / "outlined.pdf"
+    with fitz.open("svg", svg.encode()) as drawing, fitz.open("pdf", drawing.convert_to_pdf()) as outlined:
+        outlined.save(str(path))
+    result, _ = run(path)
+    assert flags(result) == {1: "no_text_layer"}
 
 
 @pytest.mark.parametrize("dense", [True, False], ids=["dense", "sparse"])
