@@ -96,6 +96,7 @@ not flagged. In S3 output mode, `manifest.json` and the response carry
 The function returns `success: false` only for:
 
 - `error_code: "TOO_MANY_WORDS"` (`error_type: "QualityCheckFailed"`)
+- a PDF that needs a user password (`error_type: "EncryptedPdf"`; the message says "password protected")
 - a PDF that can't be opened or has no pages
 - unexpected exceptions
 

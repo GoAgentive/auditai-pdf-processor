@@ -73,6 +73,17 @@ def process_pdf_from_s3(
         file_size = os.path.getsize(local_path)
         logger.info("Downloaded %s (%d bytes) to %s", key, file_size, local_path)
 
+        # A PDF that needs a user password can't be read at all (neither by
+        # us nor by OCR); say so instead of failing on the first page read.
+        # An owner-password-only PDF opens normally and is processed.
+        with fitz.open(local_path) as probe:
+            if probe.needs_pass:
+                return {
+                    "success": False,
+                    "error": "File may be password protected: the PDF requires a password to open",
+                    "error_type": "EncryptedPdf",
+                }
+
         # Step 2: Early quality check (fast — no pymupdf4llm)
         if graphics_mode != "graphics_only":
             passed, stats = run_early_quality_check(local_path, max_words=max_words)

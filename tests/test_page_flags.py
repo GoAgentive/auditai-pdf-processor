@@ -451,6 +451,26 @@ def test_unopenable_pdf_fails(tmp_path, run):
     assert "error_type" in result
 
 
+def test_password_protected_pdf_fails_with_a_distinct_error(tmp_path, run):
+    path = tmp_path / "locked.pdf"
+    with fitz.open(str(NOTE)) as doc:
+        doc.save(str(path), encryption=fitz.PDF_ENCRYPT_AES_256, user_pw="user", owner_pw="owner")
+    result, _ = run(path)
+    assert result["success"] is False
+    assert result["error_type"] == "EncryptedPdf"
+    assert "password protected" in result["error"]
+
+
+def test_owner_password_only_pdf_is_processed(tmp_path, run):
+    path = tmp_path / "restricted.pdf"
+    with fitz.open(str(NOTE)) as doc:
+        doc.save(str(path), encryption=fitz.PDF_ENCRYPT_AES_256, user_pw="", owner_pw="owner")
+    result, _ = run(path)
+    assert result["success"] is True
+    assert result["pages_needing_ocr"] == []
+    assert "FOB Destination" in result["structured_data"][0]["text"]
+
+
 def test_zero_page_pdf_fails(tmp_path, run):
     path = tmp_path / "empty.pdf"
     path.write_bytes(
