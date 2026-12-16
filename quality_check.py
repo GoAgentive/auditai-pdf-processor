@@ -51,6 +51,9 @@ MAX_GLYPH_PATH_HEIGHT = 40
 # A straight-edged filled path covering at least this share of its box is
 # a rectangle-like shape (shading, rule, panel), not a glyph.
 RECT_LIKE_FILL_RATIO = 0.85
+# A filled path taller than a glyph can still be outlined text when it is a
+# compound path of many glyph subpaths (a paragraph drawn as one path).
+MIN_COMPOUND_GLYPH_SUBPATHS = 10
 # Rendering decodes every source image at full resolution; past this many
 # source pixels, don't render — treat the page as needing OCR.
 MAX_RENDER_SOURCE_PIXELS = 20_000_000
@@ -322,7 +325,7 @@ def _has_unread_text_ink(page: fitz.Page) -> bool:
     sample = fitz.Pixmap(fitz.csGRAY, rendered.irect, False)
     sample.clear_with(255)
     regions = [fitz.Rect(image["bbox"]) for image in images]
-    regions += [path["rect"] for path in page.get_drawings() if _is_glyph_like(path)]
+    regions += [box for path in page.get_drawings() for box in _glyph_regions(path)]
     for region in regions:
         box = ((region * rotation * matrix) + (-1, -1, 1, 1)).irect & rendered.irect
         if not box.is_empty:
@@ -342,31 +345,74 @@ def _has_unread_text_ink(page: fitz.Page) -> bool:
     return False
 
 
-def _is_glyph_like(path: dict) -> bool:
-    """A filled vector path that could be outlined text.
+def _glyph_regions(path: dict) -> List[fitz.Rect]:
+    """Boxes of a filled vector path that could be outlined text.
 
-    Excluded: unfilled (stroked) paths; rectangles, quads and closed
-    polygons that fill most of their box (cell shading, rules, panels);
-    thin rules; and anything taller than a 48pt headline glyph (rounded
-    background panels, seals, chart wedges and circles).
+    A path up to a headline glyph's height counts whole unless it is a thin
+    rule or rectangle-like (cell shading, rules, small panels). A taller
+    path counts only as a compound path of glyphs — a paragraph drawn as
+    one path: 10+ subpaths, 80%+ of them glyph-height and 30%+ curved —
+    and then only its glyph-height subpaths. Rounded background panels,
+    circles and seal shapes (one large subpath each) and compound shading
+    (straight-edged bands) don't qualify.
     """
     if path.get("fill") is None:
-        return False
+        return []
     rect = path["rect"]
-    if rect.height > MAX_GLYPH_PATH_HEIGHT or min(rect.width, rect.height) <= 2:
-        return False
-    return not _is_rect_like(path)
+    if rect.height <= MAX_GLYPH_PATH_HEIGHT:
+        if min(rect.width, rect.height) <= 2 or _is_rect_like(path["items"], rect):
+            return []
+        return [rect]
+
+    subpaths = _subpaths(path["items"])
+    if len(subpaths) < MIN_COMPOUND_GLYPH_SUBPATHS:
+        return []
+    boxes = [box for box, _ in subpaths if box.height <= MAX_GLYPH_PATH_HEIGHT]
+    curved = sum(1 for _, has_curve in subpaths if has_curve)
+    if len(boxes) < 0.8 * len(subpaths) or curved < 0.3 * len(subpaths):
+        return []
+    return boxes
 
 
-def _is_rect_like(path: dict) -> bool:
-    items = path["items"]
+def _subpaths(items: list) -> List[Tuple[fitz.Rect, bool]]:
+    """Split a path's items into subpaths: (bounding box, has curves).
+
+    get_drawings() has no move-to items; a subpath starts wherever an item
+    doesn't begin at the previous item's end point. Rects and quads are
+    subpaths of their own.
+    """
+    result = []
+    points: list = []
+    has_curve = False
+    last = None
+    for item in items:
+        op = item[0]
+        if op in ("re", "qu"):
+            result.append((fitz.Rect(item[1].rect if op == "qu" else item[1]), False))
+            last = None
+            continue
+        start, end = item[1], item[-1]
+        if points and (last is None or abs(start.x - last.x) > 0.01 or abs(start.y - last.y) > 0.01):
+            result.append((fitz.Rect(min(p.x for p in points), min(p.y for p in points),
+                                     max(p.x for p in points), max(p.y for p in points)), has_curve))
+            points, has_curve = [], False
+        points.extend(item[1:])
+        has_curve = has_curve or op == "c"
+        last = end
+    if points:
+        result.append((fitz.Rect(min(p.x for p in points), min(p.y for p in points),
+                                 max(p.x for p in points), max(p.y for p in points)), has_curve))
+    return result
+
+
+def _is_rect_like(items: list, rect: fitz.Rect) -> bool:
     if any(item[0] in ("re", "qu") for item in items):
         return True
     if any(item[0] != "l" for item in items):
         return False  # has curves
     polygon = [items[0][1]] + [item[2] for item in items]
     area = abs(sum(a.x * b.y - b.x * a.y for a, b in zip(polygon, polygon[1:]))) / 2
-    box = path["rect"].get_area()
+    box = rect.get_area()
     return box > 0 and area / box >= RECT_LIKE_FILL_RATIO
 
 

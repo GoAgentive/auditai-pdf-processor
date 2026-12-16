@@ -358,8 +358,72 @@ def add_vector_seal(doc):
     page.insert_text((200, 430), "Approved by the Board of Directors 2025")
 
 
+def add_compound_shading(doc):
+    """Every alternate-row band of a schedule in ONE compound filled path."""
+    page = _new_page(doc)
+    shape = page.new_shape()
+    for r in range(1, 30, 2):
+        y0, y1 = 100 + r * 20, 120 + r * 20
+        shape.draw_polyline([(40, y0), (572, y0), (572, y1), (40, y1), (40, y0)])
+    shape.finish(color=None, fill=(0.88, 0.88, 0.88), closePath=True)
+    shape.commit()
+    page.insert_text((40, 80), "Trial balance detail")
+
+
+def _outlined_glyph_items(size=10):
+    with fitz.open() as source:
+        page = source.new_page()
+        y = 80
+        while y < page.rect.height - 60:
+            page.insert_text((40, y), "Invoice total due 4,321.00 net thirty days", fontsize=size)
+            y += size * 1.6
+        svg = page.get_svg_image(text_as_path=True)
+    with fitz.open("svg", svg.encode()) as drawing, fitz.open("pdf", drawing.convert_to_pdf()) as outlined:
+        return [item for path in outlined[0].get_drawings() if path.get("fill") is not None for item in path["items"]]
+
+
+def add_compound_outlined_paragraph(doc):
+    """A page of outlined text emitted as ONE compound filled path."""
+    page = _new_page(doc)
+    shape = page.new_shape()
+    for item in _outlined_glyph_items():
+        if item[0] == "l":
+            shape.draw_line(item[1], item[2])
+        elif item[0] == "c":
+            shape.draw_bezier(item[1], item[2], item[3], item[4])
+        elif item[0] == "re":
+            shape.draw_rect(item[1])
+        elif item[0] == "qu":
+            shape.draw_quad(item[1])
+    shape.finish(color=None, fill=(0, 0, 0), even_odd=True, closePath=False)
+    shape.commit()
+
+
+def add_compound_blob_paragraph(doc):
+    """30 lines of glyph-sized blobs as ONE compound filled path."""
+    page = _new_page(doc)
+    shape = page.new_shape()
+    for line in range(30):
+        x = 40
+        while x < 540:
+            width = 4 + (x * 7 + line * 3) % 5
+            shape.draw_oval(fitz.Rect(x, 80 + line * 20, x + width, 90 + line * 20))
+            x += width + (5 if (x // 37) % 5 else 9)
+    shape.finish(color=None, fill=(0, 0, 0))
+    shape.commit()
+
+
+@pytest.mark.parametrize("builder", [add_compound_outlined_paragraph, add_compound_blob_paragraph],
+                         ids=lambda b: b.__name__[4:])
+def test_outlined_paragraph_as_one_compound_path_is_flagged(tmp_path, run, builder):
+    pdf = build(tmp_path, "compound.pdf", add_digital, builder)
+    result, _ = run(pdf)
+    assert flags(result) == {2: "no_text_layer"}
+
+
 @pytest.mark.parametrize("builder", [add_ruled_schedule, add_empty_ruled_grid, add_thin_rect_grid, add_blank_form,
-                                     add_polyline_shaded_schedule, add_rounded_panel_schedule, add_vector_seal],
+                                     add_polyline_shaded_schedule, add_rounded_panel_schedule, add_vector_seal,
+                                     add_compound_shading],
                          ids=lambda b: b.__name__[4:])
 def test_ruled_digital_pages_flag_nothing(tmp_path, run, builder):
     """Vector rules, boxes, shading, panels and seals are layout, not unread
