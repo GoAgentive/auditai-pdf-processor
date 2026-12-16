@@ -12,6 +12,7 @@ import json
 import math
 import os
 import pathlib
+import random
 import shutil
 import sys
 
@@ -471,6 +472,185 @@ def test_outlined_text_is_flagged_at_body_and_headline_sizes(tmp_path, run, size
         outlined.save(str(path))
     result, _ = run(path)
     assert flags(result) == {1: "no_text_layer"}
+
+
+# --- scans on grey paper, small pasted images of text ---------------------
+
+def _grey_paper_scan(paper):
+    """The delivery note scanned at 100 dpi onto non-white paper.
+
+    `paper(y, height)` is the paper level of row y; it returns a bytes row
+    of levels (noise) or an int. Ink keeps its own level where it is darker
+    than the paper.
+    """
+    with _note() as note:
+        scan = note[0].get_pixmap(dpi=100, colorspace=fitz.csGRAY)
+    width, height, stride = scan.width, scan.height, scan.stride
+    out = bytearray(width * height)
+    for y in range(height):
+        row = scan.samples[y * stride:y * stride + width]
+        level = paper(y, height)
+        if isinstance(level, int):
+            out[y * width:(y + 1) * width] = row.translate(bytes(min(v, level) for v in range(256)))
+        else:
+            out[y * width:(y + 1) * width] = bytes(map(min, row, level))
+    return fitz.Pixmap(fitz.csGRAY, width, height, bytes(out), False)
+
+
+def _noisy_paper(mean, spread, seed=1):
+    rng = random.Random(seed)
+    levels = list(range(mean - spread, mean + spread + 1))
+    return lambda y, height: bytes(rng.choices(levels, k=850))
+
+
+GREY_PAPERS = {
+    "paper200": lambda y, h: 200,
+    "paper210": lambda y, h: 210,
+    "paper220": lambda y, h: 220,
+    "paper180": lambda y, h: 180,
+    "photo190pm25": _noisy_paper(190, 25),
+    "photo205pm15": _noisy_paper(205, 15),
+    "gradient220to170": lambda y, h: int(220 - 50 * y / h),
+}
+
+
+@pytest.mark.parametrize("paper", GREY_PAPERS, ids=str)
+def test_a_scan_on_grey_or_uneven_paper_is_flagged(tmp_path, run, paper):
+    """Paper and ink are judged against the page's own background. With an
+    absolute cut-off (paper >= 224, ink <= 223) none of these were flagged:
+    the paper itself counted as ink, so a row was one long run."""
+    def builder(doc):
+        page = _new_page(doc)
+        page.insert_image(page.rect, pixmap=_grey_paper_scan(GREY_PAPERS[paper]))
+
+    pdf = build(tmp_path, "grey.pdf", add_digital, builder)
+    result, _ = run(pdf)
+    assert flags(result) == {2: "scanned_image"}
+
+
+def _text_image(lines, size, box, dpi=300):
+    """A picture of `lines` of text at `size` pt, as pasted into box."""
+    with fitz.open() as source:
+        page = source.new_page(width=box.width, height=box.height)
+        for row, line in enumerate(lines):
+            page.insert_text((5, 5 + size + row * size * 1.2), line, fontsize=size)
+        return page.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY)
+
+
+INVOICES = ["Inv 1042  03/02/25  Net 30  $4,120.00", "Inv 1043  03/09/25  Net 30  $9,880.50",
+            "Inv 1047  03/15/25  Net 45  $1,200.00", "Inv 1051  03/28/25  Net 30  $15,402.75",
+            "Total outstanding  $30,603.25"]
+
+
+def add_pasted_two_lines(doc):
+    page = _new_page(doc)
+    box = fitz.Rect(50, 100, 350, 140)
+    page.insert_image(box, pixmap=_text_image(INVOICES[:2], 10, box))
+
+
+def add_pasted_three_lines(doc):
+    page = _new_page(doc)
+    box = fitz.Rect(50, 100, 350, 150)
+    page.insert_image(box, pixmap=_text_image(INVOICES[:3], 10, box))
+
+
+def add_pasted_small_table(doc):
+    """Five lines at 8 pt in a 200 x 50 pt box."""
+    page = _new_page(doc)
+    box = fitz.Rect(50, 100, 250, 150)
+    page.insert_image(box, pixmap=_text_image(INVOICES, 8, box))
+
+
+def add_pasted_table_with_words(doc):
+    """Three pasted lines and 40 selectable words elsewhere on the page."""
+    add_pasted_three_lines(doc)
+    page = doc[-1]
+    page.insert_textbox(fitz.Rect(50, 600, 560, 780), " ".join(f"word{i}" for i in range(40)), fontsize=10)
+
+
+def add_quarter_page_scan(doc):
+    """A 200 dpi scan of 12 lines of 10 pt text shrunk to a quarter page."""
+    with fitz.open() as source:
+        sheet = source.new_page(width=612, height=792)
+        sheet.insert_textbox(fitz.Rect(50, 50, 562, 742),
+                             "\n".join(f"Line {i} amount {i * 13}.00" for i in range(12)), fontsize=10)
+        scan = sheet.get_pixmap(dpi=200, colorspace=fitz.csGRAY)
+    page = doc.new_page(width=612, height=792)
+    page.insert_image(fitz.Rect(0, 0, 306, 396), pixmap=scan)
+
+
+@pytest.mark.parametrize("builder", [add_pasted_two_lines, add_pasted_three_lines, add_pasted_small_table,
+                                     add_quarter_page_scan],
+                         ids=lambda b: b.__name__[4:])
+def test_a_small_pasted_image_of_text_is_flagged(tmp_path, run, builder):
+    """At the whole-page render a few lines in a small image made too few
+    ink rows for MIN_UNREAD_TEXT_ROW_PAIRS; the image is now also rendered
+    on its own and its lines of print counted."""
+    pdf = build(tmp_path, "pasted.pdf", add_digital, builder)
+    result, _ = run(pdf)
+    assert flags(result) == {2: "no_text_layer"}
+
+
+def test_a_small_pasted_image_of_text_beside_digital_words_is_flagged(tmp_path, run):
+    pdf = build(tmp_path, "pasted.pdf", add_digital, add_pasted_table_with_words)
+    result, _ = run(pdf)
+    assert flags(result) == {2: "sparse_text"}
+    assert "word39" in result["structured_data"][1]["text"]
+
+
+def add_grey_blank(doc, level=215):
+    """A blank sheet scanned grey: a uniform full-page image."""
+    page = _new_page(doc)
+    paper = fitz.Pixmap(fitz.csGRAY, fitz.IRect(0, 0, 850, 1100), False)
+    paper.clear_with(level)
+    page.insert_image(page.rect, pixmap=paper)
+
+
+def add_grey_cover(doc):
+    """A solid grey vector cover with a title in selectable text."""
+    page = _new_page(doc)
+    page.draw_rect(page.rect, color=None, fill=(0.75, 0.75, 0.75))
+    page.insert_text((72, 300), "Annual Report 2025", fontsize=28)
+    page.insert_text((72, 340), "Acme Holdings Inc. Consolidated Financial Statements", fontsize=12)
+
+
+def add_grey_image_cover(doc):
+    """The same cover with its grey background as a full-page image, a logo
+    image and a line of selectable words over the grey."""
+    add_grey_blank(doc, level=190)
+    page = doc[-1]
+    logo = fitz.Pixmap(fitz.csGRAY, fitz.IRect(0, 0, 300, 300), False)
+    logo.clear_with(255)
+    logo.set_rect(fitz.IRect(50, 50, 250, 250), (40,))
+    page.insert_image(fitz.Rect(72, 100, 172, 200), pixmap=logo)
+    page.insert_text((72, 300), "Annual Report 2025", fontsize=28)
+    page.insert_text((72, 340), "Acme Holdings Inc. Consolidated Financial Statements", fontsize=12)
+
+
+@pytest.mark.parametrize("builder", [add_grey_blank, lambda d: add_grey_blank(d, 235), lambda d: add_grey_blank(d, 160),
+                                     add_grey_cover, add_grey_image_cover],
+                         ids=["grey_blank_215", "grey_blank_235", "grey_blank_160", "grey_cover",
+                              "grey_image_cover"])
+def test_grey_blank_pages_and_grey_covers_flag_nothing(tmp_path, run, builder):
+    pdf = build(tmp_path, "grey.pdf", add_digital, builder)
+    result, _ = run(pdf)
+    assert result["success"] is True
+    assert flags(result) == {}
+
+
+def test_a_dense_digital_page_is_never_rendered(tmp_path, run, monkeypatch):
+    """Pages with MIN_WORDS_PER_PAGE+ words skip both rendering checks."""
+    import quality_check
+
+    def fail(*args, **kwargs):
+        raise AssertionError("rendered a dense digital page")
+
+    monkeypatch.setattr(quality_check, "_has_unread_raster", fail)
+    monkeypatch.setattr(quality_check, "_has_unread_text_ink", fail)
+    pdf = build(tmp_path, "digital.pdf", add_digital, lambda d: add_digital(d, NOTE_1))
+    result, _ = run(pdf)
+    assert result["success"] is True
+    assert flags(result) == {}
 
 
 @pytest.mark.parametrize("dense", [True, False], ids=["dense", "sparse"])
