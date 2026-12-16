@@ -63,6 +63,51 @@ This Lambda function processes PDF documents from S3 using PyMuPDF and returns b
 }
 ```
 
+### Per-page OCR flags
+
+The function always returns the text it extracted. It does not fail a file
+because some pages look scanned. Instead it flags those pages so the caller
+can OCR only those pages, when it needs their text:
+
+```json
+{
+  "success": true,
+  "pages_needing_ocr": [{"page": 3, "reason": "scanned_image"}],
+  "structured_data": [
+    {"page_number": 1, "needs_ocr": false, "ocr_reason": null, "text": "...", "metadata": {"page_number": 1}},
+    {"page_number": 3, "needs_ocr": true, "ocr_reason": "scanned_image", "text": "", "metadata": {"page_number": 3}}
+  ]
+}
+```
+
+Pages are 1-based, and every page has a `structured_data` entry. Each `reason` is one of:
+
+- `scanned_image`: a page with fewer than 75 words that is covered by a large raster image with printed marks the words don't account for.
+- `no_text_layer`: a page with no words that has printed-looking ink, such as text drawn as vector outlines.
+- `sparse_text`: the same as `no_text_layer`, but the page has a few words.
+- `garbled_text`: the page's text is corrupted, for example binary "words", encoding failures or fragmented text.
+- `markdown_dropped_text`: the markdown kept less than 75% of the page's words. The page returns plain `get_text` text instead of its markdown.
+
+Blank pages and short digital pages, such as a cover or a signature page, are
+not flagged. In S3 output mode, `manifest.json` and the response carry
+`pages_needing_ocr`, and each `page_N.json` carries the per-page fields in its
+`structured_data`.
+
+The function returns `success: false` only for:
+
+- `error_code: "TOO_MANY_WORDS"` (`error_type: "QualityCheckFailed"`)
+- a PDF that can't be opened or has no pages
+- unexpected exceptions
+
+## Testing
+
+Run the tests in a container with the pinned dependencies:
+
+```bash
+docker run --rm -v "$PWD":/w -w /w python:3.12 sh -c \
+  "pip install -q -r requirements.txt pytest && python -m pytest -q tests"
+```
+
 ## Building and Deployment
 
 ### Local Development

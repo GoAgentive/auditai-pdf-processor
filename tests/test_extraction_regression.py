@@ -12,7 +12,7 @@ amounts, on Skia-generated invoices — so the pin stays on 1.27.2.3.)
 The fixtures are HeadlessChrome/Skia-generated delivery notes that
 reproduce the loss. These tests run the same code paths the Lambda uses
 (extraction.extract_markdown_parallel -> pymupdf4llm.to_markdown with
-page_chunks=True, plus the quality gates from quality_check.py).
+page_chunks=True, plus the per-page checks from quality_check.py).
 """
 
 import json
@@ -26,7 +26,7 @@ import fitz
 import pytest
 
 from extraction import extract_markdown_parallel, extract_words
-from quality_check import run_early_quality_check, run_markdown_quality_check
+from quality_check import markdown_dropped_text, markdown_word_ratio, run_early_quality_check
 
 FIXTURES = pathlib.Path(__file__).parent / "fixtures"
 SKIA_PDFS = sorted(FIXTURES.glob("skia_delivery_note_*.pdf"))
@@ -114,7 +114,7 @@ def test_sanitized_chunks_are_json_serializable(pdf_path):
 
 
 def test_quality_gates_pass_with_full_extraction():
-    """With the header intact, the markdown/word-mismatch gate passes cleanly.
+    """With the header intact, no page is flagged and markdown keeps its words.
 
     Under 0.2.9 this fixture scored word_ratio 0.79 — above the 0.75
     fallback threshold — so the mutilated extraction leaked to production.
@@ -122,15 +122,16 @@ def test_quality_gates_pass_with_full_extraction():
     pdf_path = str(FIXTURES / "skia_delivery_note_2.pdf")
     passed, stats = run_early_quality_check(pdf_path)
     assert passed, f"early quality check failed: {stats}"
+    assert stats["page_flags"] == {}, stats
 
     chunks = _markdown_chunks(pdf_path)
-    md_passed, md_stats = run_markdown_quality_check(
-        chunks, early_word_count=stats["word_count"]
-    )
-    assert md_passed, f"markdown quality check failed: {md_stats}"
-    assert md_stats["word_ratio"] >= 0.9, (
-        f"markdown lost words vs raw extraction: {md_stats}"
-    )
+    with fitz.open(pdf_path) as doc:
+        words = extract_words(doc)
+    for number, chunk in enumerate(chunks, 1):
+        page_words = [w.text for w in words if w.page == number]
+        assert not markdown_dropped_text(chunk["text"], page_words)
+        ratio = markdown_word_ratio(chunk["text"], page_words)
+        assert ratio >= 0.9, f"markdown lost words vs raw extraction on page {number}: {ratio}"
 
 
 @pytest.mark.parametrize("pdf_path", SKIA_PDFS, ids=lambda p: p.name)
@@ -145,7 +146,7 @@ def test_word_bounding_boxes_extracted(pdf_path):
 
 
 @pytest.mark.parametrize("kind", ["scan", "header", "blank", "blank-image", "logo", "dark-cover", "border", "tiled", "rotated-scan"])
-def test_mixed_pdf_keeps_scanned_content_on_the_ocr_path(tmp_path, kind):
+def test_mixed_pdf_flags_only_the_scanned_page(tmp_path, kind):
     # Two digital notes make the document-wide word ratio pass even if the
     # following printed page would be completely missing from the output.
     target = tmp_path / "mixed.pdf"
@@ -176,9 +177,10 @@ def test_mixed_pdf_keeps_scanned_content_on_the_ocr_path(tmp_path, kind):
         doc.save(target)
 
     passed, stats = run_early_quality_check(str(target))
+    # The file always passes now; a scanned page is a per-page flag.
+    assert passed, stats
+    assert "error_code" not in stats
     if kind in ("scan", "header", "rotated-scan", "tiled"):
-        assert not passed
-        assert "Page 3" in stats["failure_reason"]
-        assert "error_code" not in stats  # ordinary quality failure routes to OCR
+        assert stats["page_flags"] == {3: "scanned_image"}, stats
     else:
-        assert passed, stats
+        assert stats["page_flags"] == {}, stats

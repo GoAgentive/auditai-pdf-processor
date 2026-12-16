@@ -1,7 +1,9 @@
-"""Early quality checks using fast word extraction (no pymupdf4llm dependency).
+"""Per-page OCR checks using fast word extraction (no pymupdf4llm dependency).
 
-Runs in ~0.3s for 130 pages vs ~14s for pymupdf4llm. Allows fast rejection
-of scanned/image PDFs before committing to expensive markdown extraction.
+The only whole-file refusals left are the word ceiling (TOO_MANY_WORDS) and
+a document with no pages. Every other content verdict is made page by page
+and returned as a flag: the Lambda always returns the text it extracted, and
+the app runs OCR on the flagged pages only when something needs their text.
 
 This is the single source of truth for OCR quality checks — the Elixir-side
 quality checks (ocr_quality_check.ex) defer to the Lambda for all content
@@ -11,16 +13,36 @@ quality decisions.
 import logging
 import os
 import re
-from typing import Dict, Any, Tuple
+from typing import Dict, Any, List, Tuple
 
 import fitz
 
 logger = logging.getLogger(__name__)
 
-# Minimum thresholds for machine-readable PDFs
+# A page with fewer embedded words than this is "sparse": it is inspected
+# for visible content (a scan, outlined text) its text layer does not cover.
 MIN_WORDS_PER_PAGE = 75
-MIN_TOTAL_WORDS = 10
 MAX_WORD_LENGTH = 200  # Detect binary/corrupted content
+
+# Per-page OCR reasons (the `ocr_reason` / `pages_needing_ocr[].reason` values).
+OCR_REASON_SCANNED_IMAGE = "scanned_image"
+OCR_REASON_NO_TEXT_LAYER = "no_text_layer"
+OCR_REASON_SPARSE_TEXT = "sparse_text"
+OCR_REASON_GARBLED_TEXT = "garbled_text"
+OCR_REASON_MARKDOWN_DROPPED_TEXT = "markdown_dropped_text"
+
+# Unread-ink check for sparse pages the raster check does not settle: render
+# the page (longest side this many pixels), blank out the embedded words and
+# count pairs of adjoining rows that each hold 6+ separate ink runs — the
+# signature of printed lines. A full scan or outlined (vector) page scores
+# ~90-100; a half-page pasted scan ~25; a drawn or pasted signature, a logo,
+# a chart, a border or a solid cover 0-11. Measured on synthetic pages built
+# from the Skia fixtures (tests/test_page_flags.py).
+UNREAD_INK_RENDER_SIDE = 512
+MIN_UNREAD_TEXT_ROW_PAIRS = 20
+# Rendering decodes every source image at full resolution; past this many
+# source pixels, don't render — treat the page as needing OCR.
+MAX_RENDER_SOURCE_PIXELS = 20_000_000
 
 # Per-file word ceiling, mirrored from the app's OCR_MAX_WORDS_PER_FILE. A
 # document above it is refused HERE, in the cheap word pass, before the
@@ -58,18 +80,24 @@ def parse_word_ceiling(value, default: int) -> int:
 
 
 MAX_TOTAL_WORDS = parse_word_ceiling(os.environ.get("OCR_MAX_WORDS_PER_FILE"), DEFAULT_MAX_TOTAL_WORDS)
-MIN_CONTENT_LENGTH = 50  # Minimum concatenated text length
-# Markdown must retain at least this fraction of early-check words.
+MIN_CONTENT_LENGTH = 50  # Minimum page text length for the gibberish checks
+# A page's markdown must retain at least this fraction of its embedded words.
 # pymupdf4llm legitimately reduces word count by ~10-20% (formatting,
 # deduplication), but anything below this threshold indicates dropped
-# text content which is unacceptable for audit evidence. Prefer
-# falling back to Azure OCR over accepting partial text.
+# text content which is unacceptable for audit evidence: the page returns
+# its plain `get_text` text instead and is flagged.
 MIN_MARKDOWN_WORD_RATIO = 0.75
-# Fraction of total characters that must belong to 21+ char runs of a single
-# repeated character for the document to be rejected as gibberish. Incidental
-# runs (leader dots in a ToC, "====" banners, signature lines) legitimately
-# hit the 21-char threshold; only reject when they dominate the content.
+# Below this many embedded words the ratio is too noisy to judge; such a
+# page is only flagged when its markdown kept none of them.
+MIN_MARKDOWN_JUDGED_WORDS = 10
+# Fraction of a page's characters that must belong to 21+ char runs of a
+# single repeated letter/digit for the page to be flagged as gibberish.
+# Punctuation runs (ToC leader dots, "====" banners, "____" signature lines)
+# are ignored: on a single page they can dominate legitimately.
 MAX_REPEATED_CHAR_RATIO = 0.3
+
+_ALNUM_RE = re.compile(r"[^\W_]")
+_MARKDOWN_TOKEN_SPLIT_RE = re.compile(r"[\s|]+")
 
 
 _TOKEN_RE = re.compile(r"\S+")
@@ -141,23 +169,26 @@ def _has_unread_raster(page: fitz.Page) -> bool:
 
 def run_early_quality_check(pdf_path: str, max_words: int | None = None) -> Tuple[bool, Dict[str, Any]]:
     """
-    Fast quality check using only word extraction (no pymupdf4llm).
+    Fast per-page check using only word extraction (no pymupdf4llm).
 
-    Checks (in order):
-    1. Page count > 0
-    2. Minimum total words
-    3. Minimum words per page ratio
-    4. Abnormally long words (binary content)
-    5. All pages insufficient content
-    6. Content too short
-    7. Excessive special characters (>40%)
-    8. Encoding corruption patterns
-    9. Fragmented text patterns
-    10. Repeated character sequences (when they dominate the document)
+    Refuses the whole file (passed=False) only when:
+    1. The word ceiling is crossed (`error_code` TOO_MANY_WORDS), or
+    2. The document has no pages.
+
+    Otherwise passes and flags individual pages in `stats["page_flags"]`
+    ({1-based page number: reason}). Reasons, in order of precedence:
+    - scanned_image: a sparse page whose visible raster (incl. adjoining
+      strips) carries printed marks outside the word boxes (#14's check).
+    - garbled_text: long binary "words", repeated-letter runs, excessive
+      special characters, encoding corruption or fragmented text.
+    - no_text_layer / sparse_text: a sparse page (none / few embedded words)
+      with substantial printed-looking ink its words don't cover (outlined
+      text, a smaller pasted scan).
+    Blank pages and short digital pages (cover, signature) are not flagged.
 
     Returns:
         (passed, stats) where stats contains word_count, page_count,
-        words_per_page, and failure_reason (if failed).
+        words_per_page, page_flags, and failure_reason / error_code (if failed).
     """
     # The app passes its own OCR_MAX_WORDS_PER_FILE with every invocation so the
     # two sides can never disagree; the env default only covers direct calls.
@@ -168,8 +199,7 @@ def run_early_quality_check(pdf_path: str, max_words: int | None = None) -> Tupl
         page_count = len(doc)
         total_words = 0
         sparse_pages = []
-        has_long_words = False
-        all_word_texts = []
+        garbled_pages = set()
 
         for i in range(page_count):
             page = doc[i]
@@ -198,203 +228,148 @@ def run_early_quality_check(pdf_path: str, max_words: int | None = None) -> Tupl
             total_words += word_count
 
             # Bail as soon as the running total crosses the ceiling: no more
-            # pages are read and no concatenated text is built.
+            # pages are read and no page is rendered.
             if limit > 0 and total_words > limit:
                 return False, _too_many_words_stats(total_words, page_count, i + 1, limit)
 
             if word_count < MIN_WORDS_PER_PAGE:
                 sparse_pages.append(i)
 
-            for w in words:
-                text = str(w[4])
-                all_word_texts.append(text)
-                if len(text) > MAX_WORD_LENGTH:
-                    has_long_words = True
-
-        words_per_page = total_words / page_count if page_count > 0 else 0
-        concatenated_text = " ".join(all_word_texts)
+            if _is_garbled([str(w[4]) for w in words]):
+                garbled_pages.add(i)
 
         stats = {
             "word_count": total_words,
             "page_count": page_count,
-            "words_per_page": round(words_per_page, 1),
+            "words_per_page": round(total_words / page_count, 1) if page_count else 0,
         }
 
-        # Basic extraction checks
         if page_count == 0:
             stats["failure_reason"] = "No pages found"
             return False, stats
 
-        if total_words < MIN_TOTAL_WORDS:
-            stats["failure_reason"] = f"Too few words ({total_words})"
-            return False, stats
-
-        if words_per_page < MIN_WORDS_PER_PAGE:
-            stats["failure_reason"] = (
-                f"Too few words per page ({words_per_page:.1f}, minimum {MIN_WORDS_PER_PAGE})"
-            )
-            return False, stats
-
-        if has_long_words:
-            stats["failure_reason"] = "Detected abnormally long words (binary content)"
-            return False, stats
-
-        if len(sparse_pages) == page_count:
-            stats["failure_reason"] = "All pages have insufficient content"
-            return False, stats
-
-        # Content quality checks on concatenated word text
-        if len(concatenated_text) < MIN_CONTENT_LENGTH:
-            stats["failure_reason"] = (
-                f"Content too short ({len(concatenated_text)} chars)"
-            )
-            return False, stats
-
-        gibberish_reason = _check_gibberish(concatenated_text)
-        if gibberish_reason:
-            stats["failure_reason"] = gibberish_reason
-            return False, stats
-
-        # Check after the whole-file word ceiling and existing cheap gates.
-        # Their terminal verdicts take precedence over the OCR fallback.
+        # Rendering checks run only after the whole-file word ceiling passed,
+        # so a TOO_MANY_WORDS verdict never pays for them.
+        page_flags: Dict[int, str] = {}
         for index in sparse_pages:
             page = doc[index]
             try:
-                needs_ocr = _has_unread_raster(page)
+                if _has_unread_raster(page):
+                    page_flags[index + 1] = OCR_REASON_SCANNED_IMAGE
+                    continue
             except (RuntimeError, ValueError) as exc:
                 logger.warning("Could not inspect raster content on page %d: %s", index + 1, exc)
-                needs_ocr = True
-            if needs_ocr:
-                stats["failure_reason"] = f"Page {index + 1} contains image content with insufficient embedded text"
-                return False, stats
+                page_flags[index + 1] = OCR_REASON_SCANNED_IMAGE
+                continue
+            if index in garbled_pages:
+                continue  # flagged below
+            try:
+                unread_ink = _has_unread_text_ink(page)
+            except (RuntimeError, ValueError) as exc:
+                logger.warning("Could not inspect ink on page %d: %s", index + 1, exc)
+                unread_ink = True
+            if unread_ink:
+                has_words = bool(page.get_text("words"))
+                page_flags[index + 1] = OCR_REASON_SPARSE_TEXT if has_words else OCR_REASON_NO_TEXT_LAYER
 
+        for index in garbled_pages:
+            page_flags.setdefault(index + 1, OCR_REASON_GARBLED_TEXT)
+
+        stats["sparse_pages"] = len(sparse_pages)
+        stats["page_flags"] = dict(sorted(page_flags.items()))
         return True, stats
 
     finally:
         doc.close()
 
 
-def run_markdown_quality_check(
-    page_chunks: list,
-    early_word_count: int,
-) -> Tuple[bool, Dict[str, Any]]:
+def _has_unread_text_ink(page: fitz.Page) -> bool:
+    """Check a sparse page for printed-looking ink outside its embedded words.
+
+    Catches what the raster check leaves: text drawn as vector outlines, and
+    scans pasted smaller than half the page. Blank pages, solid covers,
+    borders, logos, charts and signatures score far below the threshold.
     """
-    Post-extraction quality check on pymupdf4llm markdown output.
+    if sum(image["width"] * image["height"] for image in page.get_image_info()) > MAX_RENDER_SOURCE_PIXELS:
+        return True
+    rotation = page.rotation_matrix
+    scale = min(1, UNREAD_INK_RENDER_SIDE / max(page.rect.width, page.rect.height))
+    matrix = fitz.Matrix(scale, scale)
+    sample = page.get_pixmap(matrix=matrix, colorspace=fitz.csGRAY, alpha=False, annots=False)
+    for word in page.get_text("words"):
+        box = fitz.Rect(word[:4]) * rotation * matrix
+        mask = (box + (-1, -1, 1, 1)).irect & sample.irect
+        if not mask.is_empty:
+            sample.set_rect(mask, (255,))
 
-    Catches the gap where word extraction passes (PDF has selectable text)
-    but pymupdf4llm produces empty/trivial markdown. This happens with
-    certain PDF structures (Type3 fonts, Chrome-generated PDFs with
-    full-page background images, XFA forms), where pymupdf4llm's layout
-    engine misclassifies text inside vector graphic clusters and drops it.
+    samples = sample.samples
+    pairs = 0
+    previous_row_has_ink_runs = False
+    for y in range(sample.height):
+        row = samples[y * sample.stride:y * sample.stride + sample.width]
+        has_ink_runs = len(_INK_RUN.findall(row)) >= 6
+        if previous_row_has_ink_runs and has_ink_runs:
+            pairs += 1
+            if pairs >= MIN_UNREAD_TEXT_ROW_PAIRS:
+                return True
+        previous_row_has_ink_runs = has_ink_runs
+    return False
 
-    Args:
-        page_chunks: List of page chunk dicts from pymupdf4llm.
-        early_word_count: Word count from the early quality check
-            (fitz get_text("words")). Used to detect markdown/word mismatch
-            where raw extraction finds content but markdown drops it.
 
-    Returns:
-        (passed, stats) where stats contains page-level markdown metrics
-        and failure_reason (if failed).
+def _is_garbled(word_texts: List[str]) -> bool:
+    """Per-page text-layer corruption: binary words or a gibberish pattern."""
+    if any(len(text) > MAX_WORD_LENGTH for text in word_texts):
+        return True
+    return _check_gibberish(" ".join(word_texts)) is not None
+
+
+def _count_words(tokens) -> int:
+    return sum(1 for token in tokens if _ALNUM_RE.search(token))
+
+
+def markdown_word_ratio(markdown: str, page_words: List[str]) -> float | None:
+    """Fraction of a page's embedded words (tokens with a letter or digit)
+    that its markdown kept; None when the page has no such words.
+
+    Markdown tokens are split on whitespace and table pipes so "|Cash|12,450|"
+    counts as two words, like the page's own word boxes.
     """
-    if not page_chunks:
-        return False, {
-            "failure_reason": "No markdown chunks produced",
-            "pages_with_content": 0,
-            "total_md_chars": 0,
-        }
+    page_count = _count_words(page_words)
+    if page_count == 0:
+        return None
+    return _count_words(_MARKDOWN_TOKEN_SPLIT_RE.split(markdown)) / page_count
 
-    total_pages = len(page_chunks)
-    pages_with_content = 0
-    total_md_chars = 0
-    empty_pages = []
 
-    for i, chunk in enumerate(page_chunks):
-        text = (chunk.get("text") or "").strip()
-        char_count = len(text)
-        total_md_chars += char_count
-        if char_count > 0:
-            pages_with_content += 1
-        else:
-            empty_pages.append(i + 1)  # 1-indexed
+def markdown_dropped_text(markdown: str, page_words: List[str]) -> bool:
+    """True when pymupdf4llm dropped a page's text: its markdown kept none of
+    the page's words, or (with enough words to judge) under 75% of them.
 
-    md_chars_per_page = round(total_md_chars / total_pages, 1)
-
-    stats = {
-        "pages_with_content": pages_with_content,
-        "total_pages": total_pages,
-        "total_md_chars": total_md_chars,
-        "md_chars_per_page": md_chars_per_page,
-    }
-
-    # All pages produced empty markdown
-    if pages_with_content == 0:
-        stats["failure_reason"] = "All pages produced empty markdown"
-        stats["empty_pages"] = empty_pages
-        return False, stats
-
-    # Less than 20% of pages have content (for docs with 5+ pages)
-    if total_pages >= 5 and pages_with_content / total_pages < 0.2:
-        stats["failure_reason"] = (
-            f"Too few pages with markdown content "
-            f"({pages_with_content}/{total_pages})"
-        )
-        stats["empty_pages"] = empty_pages
-        return False, stats
-
-    # Total content is trivially short (less than 20 chars per page average)
-    if md_chars_per_page < 20:
-        stats["failure_reason"] = (
-            f"Markdown content too sparse ({md_chars_per_page} chars/page avg)"
-        )
-        return False, stats
-
-    # Markdown/word mismatch: pymupdf4llm dropped most content.
-    # This catches cases where vector graphic clusters (e.g. invoice grid
-    # lines) cause the layout engine to skip text blocks that fall inside
-    # the cluster bounding box, even though raw word extraction finds them.
-    if early_word_count > 0:
-        md_text = " ".join(
-            (chunk.get("text") or "").strip() for chunk in page_chunks
-        )
-        md_word_count = len(md_text.split())
-        word_ratio = md_word_count / early_word_count
-        stats["early_word_count"] = early_word_count
-        stats["md_word_count"] = md_word_count
-        stats["word_ratio"] = round(word_ratio, 3)
-
-        if word_ratio < MIN_MARKDOWN_WORD_RATIO:
-            stats["failure_reason"] = (
-                f"Markdown/word mismatch: markdown produced {md_word_count} words "
-                f"but raw extraction found {early_word_count} "
-                f"(ratio {word_ratio:.1%}, threshold {MIN_MARKDOWN_WORD_RATIO:.0%})"
-            )
-            return False, stats
-
-    if empty_pages:
-        logger.info(
-            "Markdown quality check: %d empty pages: %s",
-            len(empty_pages),
-            empty_pages[:20],
-        )
-
-    return True, stats
+    Catches the gap where word extraction finds text but the layout engine
+    skips it (Type3 fonts, Chrome PDFs with full-page background images, XFA
+    forms, text inside vector-graphic clusters such as invoice grid lines).
+    """
+    ratio = markdown_word_ratio(markdown, page_words)
+    if ratio is None:
+        return False
+    if ratio == 0:
+        return True
+    return _count_words(page_words) >= MIN_MARKDOWN_JUDGED_WORDS and ratio < MIN_MARKDOWN_WORD_RATIO
 
 
 def _check_gibberish(text: str) -> str | None:
     """
-    Check concatenated word text for gibberish/corruption patterns.
+    Check one page's concatenated word text for gibberish/corruption patterns.
 
-    Returns failure reason string if gibberish detected, None if clean.
+    Returns the reason string if gibberish detected, None if clean.
     """
     if len(text) < MIN_CONTENT_LENGTH:
         return None
 
-    # Repeated character sequences (e.g. "aaaaaaaaaaaaaaaaaaaaaa") — only
-    # rejects when these runs dominate the document. Avoids false positives
-    # on ToC leader dots, "====" banners, and "____" signature lines.
+    # Repeated letter/digit sequences (e.g. "aaaaaaaaaaaaaaaaaaaaaa") — only
+    # when these runs dominate the page. Punctuation runs (ToC leader dots,
+    # "====" banners, "____" signature lines) don't count.
     repeat_chars = sum(
-        len(m.group(0)) for m in re.finditer(r"(.)\1{20,}", text)
+        len(m.group(0)) for m in re.finditer(r"([^\W_])\1{20,}", text)
     )
     if repeat_chars / len(text) > MAX_REPEATED_CHAR_RATIO:
         return "Detected repeated character sequences"

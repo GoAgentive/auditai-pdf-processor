@@ -1,7 +1,7 @@
 """AWS Lambda handler for PDF processing with PyMuPDF.
 
 Thin entry point that orchestrates:
-1. Early quality check (fast word extraction, ~0.3s)
+1. Early per-page check (fast word extraction; flags pages needing OCR)
 2. Parallel markdown extraction (multiprocessing across 6 vCPUs)
 3. Parallel S3 output (ThreadPoolExecutor for per-page writes)
 """
@@ -14,8 +14,13 @@ import os
 from typing import Dict, Any
 
 from models import DocumentInfo, PDFProcessingResponse
-from quality_check import run_early_quality_check, run_markdown_quality_check
+from quality_check import (
+    OCR_REASON_MARKDOWN_DROPPED_TEXT,
+    markdown_dropped_text,
+    run_early_quality_check,
+)
 from extraction import (
+    chunks_by_page,
     extract_markdown_parallel,
     extract_words,
     extract_graphics,
@@ -54,10 +59,10 @@ def process_pdf_from_s3(
 
     Pipeline:
     1. Download to /tmp
-    2. Early quality check (word extraction only — ~0.5s on Lambda)
-    3. If quality fails: return early with failure
+    2. Early per-page check (word extraction; renders sparse pages only)
+    3. Return early only for TOO_MANY_WORDS or a zero-page document
     4. Parallel markdown extraction (multiprocessing)
-    5. Word bounding box extraction
+    5. Word bounding boxes; per-page markdown check (dropped text -> plain text + flag)
     6. Optional graphics extraction
     7. S3 output for large docs, inline for small
     """
@@ -71,8 +76,14 @@ def process_pdf_from_s3(
         # Step 2: Early quality check (fast — no pymupdf4llm)
         if graphics_mode != "graphics_only":
             passed, stats = run_early_quality_check(local_path, max_words=max_words)
-            logger.info("Quality check: passed=%s, stats=%s", passed, stats)
+            logger.info(
+                "Quality check: passed=%s, stats=%s",
+                passed,
+                {k: v for k, v in stats.items() if k != "page_flags"},
+            )
 
+            # Only whole-file verdicts fail here: the word ceiling and a
+            # document with no pages. Content problems are per-page flags.
             if not passed:
                 failure = {
                     "success": False,
@@ -82,7 +93,7 @@ def process_pdf_from_s3(
                     "page_count": stats.get("page_count", 0),
                 }
                 # Structured verdicts (e.g. TOO_MANY_WORDS) the app maps to a
-                # terminal status instead of falling back to Azure OCR.
+                # terminal status.
                 if stats.get("error_code"):
                     failure["error_code"] = stats["error_code"]
                     failure["word_limit"] = stats.get("word_limit")
@@ -104,35 +115,46 @@ def process_pdf_from_s3(
             )
 
             # Graphics-only mode: skip text extraction entirely
+            pages_needing_ocr = None
             if graphics_mode == "graphics_only":
                 per_page_graphics = extract_graphics(pdf_document)
                 structured_data = build_graphics_only_data(per_page_graphics)
                 word_bounding_boxes = []
             else:
                 # Step 3: Parallel markdown extraction
-                page_chunks = extract_markdown_parallel(local_path, page_count)
-
-                # Step 3b: Post-extraction markdown quality check
-                md_passed, md_stats = run_markdown_quality_check(
-                    page_chunks,
-                    early_word_count=stats.get("word_count", 0),
+                page_chunks = chunks_by_page(
+                    extract_markdown_parallel(local_path, page_count), page_count
                 )
-                logger.info(
-                    "Markdown quality check: passed=%s, stats=%s", md_passed, md_stats
-                )
-                if not md_passed:
-                    return {
-                        "success": False,
-                        "error": md_stats.get(
-                            "failure_reason", "Markdown quality check failed"
-                        ),
-                        "error_type": "MarkdownQualityCheckFailed",
-                        "page_count": int(page_count),
-                        "word_count": 0,
-                    }
 
                 # Step 4: Word bounding boxes (fast, ~0.3s)
                 word_bounding_boxes = extract_words(pdf_document)
+
+                # Step 4b: Per-page markdown check. A page whose markdown
+                # dropped its words (or has no chunk) returns plain text.
+                page_flags = dict(stats.get("page_flags", {}))
+                words_by_page: Dict[int, list] = {}
+                for wb in word_bounding_boxes:
+                    words_by_page.setdefault(wb.page, []).append(wb.text)
+                plain_text = {}
+                for number in range(1, page_count + 1):
+                    chunk = page_chunks.get(number)
+                    markdown = (chunk.get("text") or "") if chunk else ""
+                    dropped = markdown_dropped_text(markdown, words_by_page.get(number, []))
+                    if chunk is None or dropped:
+                        plain_text[number] = pdf_document[number - 1].get_text("text").strip()
+                    if dropped:
+                        page_flags.setdefault(number, OCR_REASON_MARKDOWN_DROPPED_TEXT)
+                page_flags = dict(sorted(page_flags.items()))
+                pages_needing_ocr = [
+                    {"page": number, "reason": reason} for number, reason in page_flags.items()
+                ]
+                logger.info(
+                    "Pages needing OCR: %d of %d (%s); missing chunks: %d",
+                    len(pages_needing_ocr),
+                    page_count,
+                    pages_needing_ocr[:20],
+                    page_count - len(page_chunks),
+                )
 
                 # Step 5: Optional graphics
                 per_page_graphics = None
@@ -140,7 +162,12 @@ def process_pdf_from_s3(
                     per_page_graphics = extract_graphics(pdf_document)
 
                 structured_data = build_structured_data(
-                    page_chunks, graphics_mode, per_page_graphics
+                    page_count,
+                    page_chunks,
+                    graphics_mode,
+                    per_page_graphics,
+                    plain_text=plain_text,
+                    page_flags=page_flags,
                 )
 
             logger.info(
@@ -160,8 +187,9 @@ def process_pdf_from_s3(
                     word_bounding_boxes,
                     structured_data,
                     document_info.to_dict(),
+                    pages_needing_ocr=pages_needing_ocr,
                 )
-                return {
+                result = {
                     "success": True,
                     "output_mode": "s3",
                     "manifest_key": manifest_key,
@@ -170,6 +198,9 @@ def process_pdf_from_s3(
                     "page_count": int(page_count),
                     "word_count": int(len(word_bounding_boxes)),
                 }
+                if pages_needing_ocr is not None:
+                    result["pages_needing_ocr"] = pages_needing_ocr
+                return result
 
             # Inline response for small documents
             response = PDFProcessingResponse(
@@ -178,6 +209,7 @@ def process_pdf_from_s3(
                 word_bounding_boxes=word_bounding_boxes,
                 word_count=int(len(word_bounding_boxes)),
                 structured_data=structured_data,
+                pages_needing_ocr=pages_needing_ocr,
             )
             return response.to_dict()
 

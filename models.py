@@ -134,7 +134,13 @@ class PageData:
         graphics: List[Any],
         text: str,
         words: List[Any],
+        page_number: Optional[int] = None,
+        needs_ocr: bool = False,
+        ocr_reason: Optional[str] = None,
     ):
+        self.page_number = page_number
+        self.needs_ocr = needs_ocr
+        self.ocr_reason = ocr_reason
         self.metadata = metadata
         self.toc_items = toc_items
         self.tables = tables
@@ -152,6 +158,9 @@ class PageData:
             "graphics": self.graphics,
             "text": str(self.text),
             "words": self.words,
+            "page_number": self.page_number,
+            "needs_ocr": bool(self.needs_ocr),
+            "ocr_reason": self.ocr_reason,
         }
 
 
@@ -163,6 +172,7 @@ class PDFProcessingResponse:
         word_bounding_boxes: List[WordBoundingBox],
         word_count: int,
         structured_data: List[PageData],
+        pages_needing_ocr: Optional[List[Dict[str, Any]]] = None,
         error: Optional[str] = None,
         error_type: Optional[str] = None,
     ):
@@ -171,6 +181,7 @@ class PDFProcessingResponse:
         self.word_bounding_boxes = word_bounding_boxes
         self.word_count = word_count
         self.structured_data = structured_data
+        self.pages_needing_ocr = pages_needing_ocr
         self.error = error
         self.error_type = error_type
 
@@ -182,6 +193,8 @@ class PDFProcessingResponse:
             "word_count": int(self.word_count),
             "structured_data": [pd.to_dict() for pd in self.structured_data],
         }
+        if self.pages_needing_ocr is not None:
+            result["pages_needing_ocr"] = self.pages_needing_ocr
 
         if self.error:
             result["error"] = str(self.error)

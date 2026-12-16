@@ -313,18 +313,50 @@ def extract_graphics(pdf_document: fitz.Document) -> List[List[Dict[str, Any]]]:
     return all_graphics
 
 
+def chunks_by_page(page_chunks: List[dict], page_count: int) -> Dict[int, dict]:
+    """Key markdown chunks by 1-based page number.
+
+    Uses the chunk's own `metadata.page_number`, so a worker that lost its
+    pages leaves a gap instead of shifting later pages onto the wrong number.
+    Falls back to list position when the metadata is missing.
+    """
+    by_page: Dict[int, dict] = {}
+    for i, chunk in enumerate(page_chunks):
+        number = (chunk.get("metadata") or {}).get("page_number")
+        if not isinstance(number, int) or not 1 <= number <= page_count:
+            number = i + 1
+        by_page.setdefault(number, chunk)
+    return by_page
+
+
 def build_structured_data(
-    page_chunks: List[dict],
+    page_count: int,
+    chunks: Dict[int, dict],
     graphics_mode: str,
     per_page_graphics: List[List[Dict[str, Any]]] = None,
+    plain_text: Dict[int, str] = None,
+    page_flags: Dict[int, str] = None,
 ) -> List[PageData]:
-    """Build PageData list from markdown chunks and optional graphics."""
+    """Build one PageData per page from markdown chunks and optional graphics.
+
+    Every page gets an entry, even one with no chunk. `plain_text` replaces
+    the markdown of pages whose markdown dropped text; `page_flags` maps a
+    page number to its OCR reason.
+    """
+    plain_text = plain_text or {}
+    page_flags = page_flags or {}
     structured_data = []
 
-    for i, chunk in enumerate(page_chunks):
+    for number in range(1, page_count + 1):
+        chunk = chunks.get(number) or {"metadata": {"page_number": number}}
         page_graphics = []
-        if per_page_graphics and i < len(per_page_graphics):
-            page_graphics = per_page_graphics[i]
+        if per_page_graphics and number - 1 < len(per_page_graphics):
+            page_graphics = per_page_graphics[number - 1]
+
+        if number in plain_text:
+            text = plain_text[number]
+        else:
+            text = (chunk.get("text") or "").strip()
 
         structured_data.append(
             PageData(
@@ -333,8 +365,11 @@ def build_structured_data(
                 tables=chunk.get("tables", []),
                 images=[],
                 graphics=page_graphics,
-                text=chunk.get("text", "").strip(),
+                text=text,
                 words=[],
+                page_number=number,
+                needs_ocr=number in page_flags,
+                ocr_reason=page_flags.get(number),
             )
         )
 
@@ -354,6 +389,7 @@ def build_graphics_only_data(
             graphics=page_graphics,
             text="",
             words=[],
+            page_number=i + 1,
         )
-        for page_graphics in per_page_graphics
+        for i, page_graphics in enumerate(per_page_graphics)
     ]

@@ -1,0 +1,415 @@
+"""Per-page OCR flags through the real Lambda entry point.
+
+The Lambda always returns its extracted text (`success: true`) and flags the
+pages that need OCR, instead of failing the whole file. Only the word
+ceiling (TOO_MANY_WORDS), an unopenable/zero-page file and exceptions fail.
+
+Each test builds its PDF from the Skia delivery-note fixtures and runs
+`index.process_pdf_from_s3` with only the S3 client replaced.
+"""
+
+import json
+import os
+import pathlib
+import shutil
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
+
+import fitz
+import pytest
+
+import index
+from extraction import extract_markdown_parallel, extract_words
+from quality_check import markdown_dropped_text
+
+FIXTURES = pathlib.Path(__file__).parent / "fixtures"
+NOTE = FIXTURES / "skia_delivery_note_2.pdf"
+NOTE_1 = FIXTURES / "skia_delivery_note_1.pdf"
+REASONS = {"scanned_image", "no_text_layer", "sparse_text", "garbled_text", "markdown_dropped_text"}
+
+
+class FakeS3:
+    """Serves local files for download_file and records put_object bodies."""
+
+    def __init__(self, files):
+        self.files = files
+        self.objects = {}
+
+    def download_file(self, bucket, key, local_path):
+        shutil.copyfile(self.files[key], local_path)
+
+    def put_object(self, Bucket, Key, Body, ContentType=None):
+        self.objects[Key] = json.loads(Body)
+
+
+@pytest.fixture
+def run(monkeypatch, tmp_path):
+    def _run(pdf_path, **kwargs):
+        key = f"uploads/{tmp_path.name}-{pathlib.Path(pdf_path).name}"
+        fake = FakeS3({key: str(pdf_path)})
+        monkeypatch.setattr(index, "s3_client", fake)
+        result = index.process_pdf_from_s3("bucket", key, **kwargs)
+        json.dumps(result)  # the handler serialises it
+        return result, fake
+
+    return _run
+
+
+# --- page builders ---------------------------------------------------------
+
+def _note():
+    return fitz.open(str(NOTE))
+
+
+def _new_page(doc):
+    with _note() as note:
+        return doc.new_page(width=note[0].rect.width, height=note[0].rect.height)
+
+
+def add_digital(doc, source=NOTE):
+    with fitz.open(str(source)) as src:
+        doc.insert_pdf(src)
+
+
+def add_scan(doc, header=None):
+    page = _new_page(doc)
+    with _note() as note:
+        page.insert_image(page.rect, pixmap=note[0].get_pixmap())
+    if header:
+        page.insert_text((30, 30), header)
+    return page
+
+
+def add_blank(doc):
+    return _new_page(doc)
+
+
+def add_outlined_text(doc):
+    """A page whose text is drawn as vector outlines: visible, no text layer."""
+    with _note() as note:
+        svg = note[0].get_svg_image(text_as_path=True)
+    with fitz.open("svg", svg.encode()) as drawing:
+        with fitz.open("pdf", drawing.convert_to_pdf()) as outlined:
+            doc.insert_pdf(outlined)
+
+
+def add_half_scan_with_caption(doc):
+    """A smaller pasted scan plus a short selectable caption."""
+    page = _new_page(doc)
+    with _note() as note:
+        page.insert_image(fitz.Rect(50, 80, 350, 480), pixmap=note[0].get_pixmap())
+    page.insert_text((50, 60), "Attachment B - received invoice")
+
+
+def add_cover(doc):
+    page = _new_page(doc)
+    page.draw_rect(fitz.Rect(100, 100, 200, 200), color=(0, 0, 1), fill=(0, 0, 1))
+    page.draw_circle((150, 150), 30, color=(1, 1, 1), fill=(1, 1, 1))
+    page.insert_text((100, 300), "Annual Report 2025", fontsize=28)
+    page.insert_text((100, 340), "Acme Holdings Inc.", fontsize=16)
+
+
+def add_dark_cover(doc):
+    page = _new_page(doc)
+    with _note() as note:
+        image = note[0].get_pixmap()
+    image.clear_with(70)
+    page.insert_image(page.rect, pixmap=image)
+
+
+def add_signature(doc):
+    page = _new_page(doc)
+    page.insert_text((72, 600), "Signed: ____________________")
+    page.insert_text((72, 620), "John Smith, Partner   Date: March 3, 2025")
+    for i in range(8):  # a drawn scribble
+        page.draw_bezier((140 + i * 12, 590), (146 + i * 12, 570), (150 + i * 12, 600), (152 + i * 12, 585))
+    # and a pasted signature image
+    sig = fitz.Pixmap(fitz.csGRAY, fitz.IRect(0, 0, 200, 50), False)
+    sig.clear_with(255)
+    for x in range(10, 190, 7):
+        sig.set_rect(fitz.IRect(x, 10 + (x % 20), x + 3, 40 - (x % 13)), (0,))
+    page.insert_image(fitz.Rect(300, 560, 500, 600), pixmap=sig)
+
+
+def add_chart(doc):
+    page = _new_page(doc)
+    page.insert_text((72, 80), "Revenue by quarter")
+    for i, h in enumerate([120, 180, 90, 220]):
+        page.draw_rect(fitz.Rect(100 + i * 80, 400 - h, 150 + i * 80, 400), fill=(0.2, 0.4, 0.8))
+    page.draw_line((90, 400), (420, 400))
+
+
+def add_garbled(doc, dense=True):
+    """A text layer that decodes to encoding-failure marks ("???")."""
+    page = _new_page(doc)
+    lines = 12 if dense else 2
+    for row in range(lines):
+        page.insert_text((40, 60 + row * 18), "Revenue ??? for ??? the year ??? ended ??? Dec ??? total ???")
+
+
+def add_table(doc):
+    """Explicit digital table cells (from #15's 5d038a8 test idea)."""
+    page = _new_page(doc)
+    for x in (55, 230, 340):
+        page.draw_line((x, 100), (x, 175))
+    for y in (100, 125, 150, 175):
+        page.draw_line((55, y), (340, y))
+    for row, (label, amount) in enumerate([("Account", "Amount"), ("Rent", "4,321"), ("Supplies", "6,789")]):
+        page.insert_text((60, 117 + 25 * row), label)
+        page.insert_text((235, 117 + 25 * row), amount)
+
+
+def build(tmp_path, name, *builders):
+    path = tmp_path / name
+    with fitz.open() as doc:
+        for builder in builders:
+            builder(doc)
+        doc.save(str(path))
+    return path
+
+
+def flags(result):
+    return {entry["page"]: entry["reason"] for entry in result["pages_needing_ocr"]}
+
+
+def assert_page_fields_consistent(result):
+    pages = result["structured_data"]
+    assert [p["page_number"] for p in pages] == list(range(1, result["document_info"]["page_count"] + 1))
+    for p in pages:
+        assert p["needs_ocr"] == (p["page_number"] in flags(result))
+        assert p["ocr_reason"] == flags(result).get(p["page_number"])
+    assert set(flags(result).values()) <= REASONS
+
+
+# --- criterion 1: fully scanned --------------------------------------------
+
+def test_fully_scanned_pdf_returns_success_with_every_non_blank_page_flagged(tmp_path, run):
+    pdf = build(tmp_path, "scanned.pdf",
+                add_scan, lambda d: add_scan(d, header="Scanned by Office Copier"),
+                add_blank, add_outlined_text)
+    result, _ = run(pdf)
+
+    assert result["success"] is True, result
+    assert "error_type" not in result
+    assert flags(result) == {1: "scanned_image", 2: "scanned_image", 4: "no_text_layer"}
+    assert_page_fields_consistent(result)
+    # Whatever text exists is returned: the copier header on page 2.
+    assert "Scanned by Office Copier" in result["structured_data"][1]["text"]
+    assert {w["page"] for w in result["word_bounding_boxes"]} == {2}
+    assert result["structured_data"][2]["needs_ocr"] is False  # blank
+
+
+# --- criterion 2: one scanned page in a digital PDF ------------------------
+
+def test_digital_pdf_with_one_scanned_page_flags_exactly_that_page(tmp_path, run):
+    digital = build(tmp_path, "digital.pdf", add_digital, lambda d: add_digital(d, NOTE_1), add_table)
+    mixed = build(tmp_path, "mixed.pdf", add_digital, lambda d: add_digital(d, NOTE_1), add_scan, add_table)
+
+    result, _ = run(mixed)
+    assert result["success"] is True, result
+    assert flags(result) == {3: "scanned_image"}
+    assert_page_fields_consistent(result)
+
+    # The digital pages carry the same markdown and words as the same pages
+    # processed on their own (the master code path: markdown chunk text,
+    # get_text("words") boxes).
+    alone, _ = run(digital)
+    assert flags(alone) == {}
+    for mixed_n, alone_n in ((1, 1), (2, 2), (4, 3)):
+        assert result["structured_data"][mixed_n - 1]["text"] == alone["structured_data"][alone_n - 1]["text"]
+        mixed_words = [{k: v for k, v in w.items() if k != "page"}
+                       for w in result["word_bounding_boxes"] if w["page"] == mixed_n]
+        alone_words = [{k: v for k, v in w.items() if k != "page"}
+                       for w in alone["word_bounding_boxes"] if w["page"] == alone_n]
+        assert mixed_words == alone_words
+    table = result["structured_data"][3]["text"]
+    cells = [[c.strip().strip("*") for c in line.strip("|").split("|")]
+             for line in table.splitlines() if line.startswith("|")]
+    assert ["Rent", "4,321"] in cells and ["Supplies", "6,789"] in cells
+
+
+@pytest.mark.parametrize("pdf_path", sorted(FIXTURES.glob("skia_delivery_note_*.pdf")), ids=lambda p: p.name)
+def test_regression_fixture_output_is_the_markdown_and_words_of_the_master_path(pdf_path, run):
+    result, _ = run(pdf_path)
+    assert result["success"] is True
+    assert result["pages_needing_ocr"] == []
+
+    with fitz.open(str(pdf_path)) as doc:
+        chunks = extract_markdown_parallel(str(pdf_path), len(doc))
+        words = [w.to_dict() for w in extract_words(doc)]
+    assert [p["text"] for p in result["structured_data"]] == [c["text"].strip() for c in chunks]
+    def same_file(metadata):  # file_path is the local download path
+        return {k: v for k, v in metadata.items() if k != "file_path"}
+
+    assert [same_file(p["metadata"]) for p in result["structured_data"]] == [same_file(c["metadata"]) for c in chunks]
+    assert result["word_bounding_boxes"] == words
+    assert result["word_count"] == len(words)
+
+
+# --- criterion 3: sparse digital pages are not flagged ---------------------
+
+def test_sparse_digital_pages_flag_nothing(tmp_path, run):
+    pdf = build(tmp_path, "sparse.pdf",
+                add_cover, add_digital, add_blank, add_signature, add_chart, add_dark_cover)
+    result, _ = run(pdf)
+
+    assert result["success"] is True, result
+    assert flags(result) == {}
+    assert_page_fields_consistent(result)
+    assert "Annual Report 2025" in result["structured_data"][0]["text"]
+    assert "John Smith" in result["structured_data"][3]["text"]
+
+
+def test_a_short_digital_only_pdf_is_returned_not_failed(tmp_path, run):
+    """Master refused anything under 75 words/page or 10 words in total."""
+    path = tmp_path / "short.pdf"
+    with fitz.open() as doc:
+        doc.new_page().insert_text((72, 72), "Received with thanks")
+        doc.save(str(path))
+    result, _ = run(path)
+    assert result["success"] is True
+    assert result["pages_needing_ocr"] == []
+    assert result["structured_data"][0]["text"] == "Received with thanks"
+
+
+# --- other reasons ---------------------------------------------------------
+
+def test_outlined_text_and_small_scan_with_caption(tmp_path, run):
+    pdf = build(tmp_path, "vector.pdf", add_digital, add_outlined_text, add_half_scan_with_caption)
+    result, _ = run(pdf)
+    assert result["success"] is True
+    assert flags(result) == {2: "no_text_layer", 3: "sparse_text"}
+    assert "Attachment B" in result["structured_data"][2]["text"]
+
+
+@pytest.mark.parametrize("dense", [True, False], ids=["dense", "sparse"])
+def test_garbled_text_layer_is_flagged_per_page(tmp_path, run, dense):
+    pdf = build(tmp_path, "garbled.pdf", add_digital, lambda d: add_garbled(d, dense), add_digital)
+    result, _ = run(pdf)
+    assert result["success"] is True
+    assert flags(result) == {2: "garbled_text"}
+    assert "Revenue" in result["structured_data"][1]["text"]  # text still returned
+
+
+def test_long_binary_word_is_garbled(tmp_path, run):
+    path = tmp_path / "binary.pdf"
+    with fitz.open() as doc:
+        add_digital(doc)
+        doc.new_page(width=2000).insert_text((10, 72), "A" + "x7Q" * 80, fontsize=4)
+        doc.save(str(path))
+    result, _ = run(path)
+    assert flags(result) == {2: "garbled_text"}
+
+
+def test_leader_dots_do_not_garble_a_contents_page(tmp_path, run):
+    path = tmp_path / "toc.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page()
+        for row, title in enumerate(["Balance sheet", "Income statement", "Cash flows", "Notes"]):
+            page.insert_text((72, 100 + row * 20), f"{title} {'.' * 60} {row + 3}", fontsize=9)
+        doc.save(str(path))
+    result, _ = run(path)
+    assert flags(result) == {}
+
+
+def test_markdown_that_drops_a_page_returns_plain_text_and_flags_it(tmp_path, run, monkeypatch):
+    pdf = build(tmp_path, "dropped.pdf", add_digital, lambda d: add_digital(d, NOTE_1), add_digital)
+    real = index.extract_markdown_parallel
+
+    def lossy(path, page_count):
+        chunks = real(path, page_count)
+        chunks[1]["text"] = chunks[1]["text"][:40]  # page 2 loses most words
+        return [chunks[0], chunks[1]]  # and page 3's chunk goes missing entirely
+
+    monkeypatch.setattr(index, "extract_markdown_parallel", lossy)
+    result, _ = run(pdf)
+
+    assert result["success"] is True
+    assert flags(result) == {2: "markdown_dropped_text", 3: "markdown_dropped_text"}
+    with fitz.open(str(pdf)) as doc:
+        for n in (2, 3):
+            assert result["structured_data"][n - 1]["text"] == doc[n - 1].get_text("text").strip()
+    assert result["structured_data"][2]["page_number"] == 3
+
+
+def test_markdown_dropped_text_thresholds():
+    words = [f"w{i}" for i in range(20)]
+    assert not markdown_dropped_text(" ".join(words[:15]), words)  # 75% kept
+    assert markdown_dropped_text(" ".join(words[:14]), words)  # 70% kept
+    assert not markdown_dropped_text("|w0|w1|w2|w3|w4|w5|w6|w7|w8|w9|w10|w11|w12|w13|w14|", words)  # pipes split cells
+    assert markdown_dropped_text("", ["Total"])  # few words, all dropped
+    assert not markdown_dropped_text("Total", ["Total", "1"])  # few words: ratio not judged
+    assert not markdown_dropped_text("", [])  # blank page
+    assert not markdown_dropped_text("**", ["—", "|"])  # no letters/digits to lose
+
+
+# --- S3 manifest mode ------------------------------------------------------
+
+def test_s3_manifest_mode_carries_page_flags(tmp_path, run):
+    builders = [add_digital] * 20 + [add_scan, add_blank]
+    pdf = build(tmp_path, "large.pdf", *builders)
+    result, fake = run(pdf, output_bucket="out", request_id="req-1")
+
+    assert result["success"] is True
+    assert result["output_mode"] == "s3"
+    assert result["pages_needing_ocr"] == [{"page": 21, "reason": "scanned_image"}]
+    manifest = next(v for k, v in fake.objects.items() if k.endswith("manifest.json"))
+    assert manifest["pages_needing_ocr"] == [{"page": 21, "reason": "scanned_image"}]
+    assert manifest["page_count"] == 22
+    pages = {k.rsplit("/", 1)[1]: v for k, v in fake.objects.items() if "/page_" in k}
+    assert len(pages) == 22
+    scanned = pages["page_21.json"]["structured_data"]
+    assert (scanned["page_number"], scanned["needs_ocr"], scanned["ocr_reason"]) == (21, True, "scanned_image")
+    for n in (1, 20, 22):
+        page = pages[f"page_{n}.json"]["structured_data"]
+        assert (page["page_number"], page["needs_ocr"], page["ocr_reason"]) == (n, False, None)
+    assert "FOB Destination" in pages["page_1.json"]["structured_data"]["text"]
+
+
+# --- failures that remain --------------------------------------------------
+
+def test_too_many_words_keeps_the_error_contract(tmp_path, run):
+    pdf = build(tmp_path, "big.pdf", add_digital, add_scan, add_digital)
+    result, _ = run(pdf, max_words=150)
+    assert result == {
+        "success": False,
+        "error": result["error"],
+        "error_type": "QualityCheckFailed",
+        "word_count": 242,
+        "page_count": 3,
+        "error_code": "TOO_MANY_WORDS",
+        "word_limit": 150,
+    }
+    assert result["error"].startswith("Too many words")
+
+
+def test_unopenable_pdf_fails(tmp_path, run):
+    path = tmp_path / "broken.pdf"
+    path.write_bytes(b"this is not a pdf")
+    result, _ = run(path)
+    assert result["success"] is False
+    assert "error_type" in result
+
+
+def test_zero_page_pdf_fails(tmp_path, run):
+    path = tmp_path / "empty.pdf"
+    path.write_bytes(
+        b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
+        b"2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj\n"
+        b"trailer<</Root 1 0 R>>\n%%EOF\n"
+    )
+    result, _ = run(path)
+    assert result["success"] is False
+
+
+def test_handler_returns_200_for_a_flagged_file(tmp_path, monkeypatch):
+    pdf = build(tmp_path, "scan.pdf", add_scan)
+    monkeypatch.setattr(index, "s3_client", FakeS3({"k/scan.pdf": str(pdf)}))
+    response = index.lambda_handler({"s3_path": "s3://bucket/k/scan.pdf"}, None)
+    assert response["statusCode"] == 200
+    body = json.loads(response["body"])
+    assert body["success"] is True
+    assert body["pages_needing_ocr"] == [{"page": 1, "reason": "scanned_image"}]
+
