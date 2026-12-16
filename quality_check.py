@@ -11,6 +11,7 @@ quality decisions.
 """
 
 import logging
+import math
 import os
 import re
 from typing import Dict, Any, List, Tuple
@@ -132,7 +133,119 @@ def _too_many_words_stats(total_words: int, page_count: int, pages_scanned: int,
     }
 
 
+# In an ink mask (see _ink_mask) ink is 0 and paper 255; a run of ink bytes
+# is one stroke crossing a row.
 _INK_RUN = re.compile(rb"[\x00-\xdf]+")
+
+# Paper is judged against each tile's own background, not an absolute white,
+# so scans on grey or off-white paper, photographed pages and lighting
+# gradients read like scans on white paper. The background of a tile is a
+# high percentile of its pixels (print leaves most of a tile as paper);
+# ink is a pixel at least INK_CONTRAST levels darker than that, and never
+# lighter than 223 (on white paper this is exactly the old absolute cut-off).
+# Both rendering checks also still apply the old absolute test (paper >= 224,
+# ink <= 223, words blanked white) and flag when either test does, so no
+# page the absolute test flagged goes unflagged (faint anti-aliased strokes
+# on off-white paper can sit under INK_CONTRAST from their tile's paper).
+INK_TILE = 32
+PAPER_PERCENTILE = 0.9
+INK_CONTRAST = 16
+_INK_TABLES = [
+    bytes(0 if value <= min(0xDF, background - INK_CONTRAST) else 255 for value in range(256))
+    for background in range(256)
+]
+
+# Raster images smaller than half the page that the whole-page ink count
+# misses (a few lines of a pasted table, a scan shrunk to a quarter page)
+# are rendered again on their own at up to this scale (216 dpi), never
+# beyond the image's own resolution, and flagged when they hold
+# MIN_IMAGE_TEXT_LINES separate lines of printed-looking ink. A signature,
+# a logo or a barcode makes one band of ink at most, a photo is mostly ink
+# against its own paper (MAX_INK_SHARE), and a table image's grid rules
+# separate its lines rather than join them.
+IMAGE_REGION_RENDER_SCALE = 3.0
+MAX_IMAGE_REGION_RENDER_PIXELS = 1_000_000
+MIN_IMAGE_REGION_AREA = 1_500  # pt²: about 1.5 x 1 inch; smaller is an icon
+# The per-image pass decodes each image again. When a page's candidate
+# images hold more source pixels than this together, they are not rendered
+# again and the page is flagged instead, as MAX_RENDER_SOURCE_PIXELS does
+# for the first pass.
+MAX_IMAGE_REGION_SOURCE_PIXELS = 8_000_000
+MIN_IMAGE_TEXT_LINES = 2
+# Printed pages are mostly paper. A raster region with more ink than this
+# against its own paper is a photo, a solid panel or a pattern, not print.
+MAX_INK_SHARE = 0.3
+MIN_TEXT_LINE_ROWS = 2
+
+
+def _ink_mask(pix: fitz.Pixmap) -> fitz.Pixmap:
+    """Binary copy of a grey pixmap: 0 where a pixel is ink against its own
+    tile's paper, 255 elsewhere. Keeps the pixmap's origin."""
+    width, height, stride = pix.width, pix.height, pix.stride
+    samples = pix.samples
+    columns = range(0, width, INK_TILE)
+    tables = []
+    for top in range(0, height, INK_TILE):
+        row_tables = []
+        for left in columns:
+            right = min(left + INK_TILE, width)
+            values = bytearray()
+            for y in range(top, min(top + INK_TILE, height), 2):
+                values += samples[y * stride + left:y * stride + right:2]
+            values = sorted(values)
+            row_tables.append(_INK_TABLES[values[int(len(values) * PAPER_PERCENTILE)]])
+        tables.append(row_tables)
+    out = bytearray(width * height)
+    for y in range(height):
+        row_tables = tables[y // INK_TILE]
+        source, target = y * stride, y * width
+        for index, left in enumerate(columns):
+            right = min(left + INK_TILE, width)
+            out[target + left:target + right] = samples[source + left:source + right].translate(row_tables[index])
+    mask = fitz.Pixmap(fitz.csGRAY, width, height, bytes(out), False)
+    mask.set_origin(pix.x, pix.y)
+    return mask
+
+
+def _blank_words(pix: fitz.Pixmap, page: fitz.Page, matrix: fitz.Matrix, white: bool = False) -> None:
+    """Paint each embedded word's box with the paper around it (or white),
+    so the words neither count as ink nor leave white holes in grey paper."""
+    rotation = page.rotation_matrix
+    for word in page.get_text("words"):
+        box = fitz.Rect(word[:4]) * rotation * matrix
+        mask = (box + (-1, -1, 1, 1)).irect & pix.irect
+        if not mask.is_empty:
+            pix.set_rect(mask, (255 if white else _surrounding_paper(pix, mask),))
+
+
+def _has_adjoining_ink_rows(pix: fitz.Pixmap) -> bool:
+    rows = _rows_with_ink_runs(pix)
+    return any(above and below for above, below in zip(rows, rows[1:]))
+
+
+def _count_adjoining_ink_rows(pix: fitz.Pixmap) -> int:
+    rows = _rows_with_ink_runs(pix)
+    return sum(1 for above, below in zip(rows, rows[1:]) if above and below)
+
+
+def _surrounding_paper(pix: fitz.Pixmap, box: fitz.IRect) -> int:
+    """The brightest of a few pixels just outside `box` (255 if none)."""
+    xs = (box.x0 - 2, (box.x0 + box.x1) // 2, box.x1 + 1)
+    ys = (box.y0 - 2, (box.y0 + box.y1) // 2, box.y1 + 1)
+    level = -1
+    for x in xs:
+        for y in ys:
+            if x == xs[1] and y == ys[1]:
+                continue
+            if pix.x <= x < pix.x + pix.width and pix.y <= y < pix.y + pix.height:
+                level = max(level, pix.pixel(x - pix.x, y - pix.y)[0])
+    return 255 if level < 0 else level
+
+
+def _rows_with_ink_runs(mask: fitz.Pixmap) -> List[bool]:
+    """Per row: does it cross 6+ separate ink runs (a line of print does)."""
+    samples, stride, width = mask.samples, mask.stride, mask.width
+    return [len(_INK_RUN.findall(samples[y * stride:y * stride + width])) >= 6 for y in range(mask.height)]
 
 
 def _has_unread_raster(page: fitz.Page) -> bool:
@@ -154,31 +267,28 @@ def _has_unread_raster(page: fitz.Page) -> bool:
     # resolution. Hand unusually large candidates to the existing OCR provider.
     pixels = sum(image["width"] * image["height"] for image, box in zip(images, boxes)
                  if box.intersects(region))
-    if pixels > 20_000_000:
+    if pixels > MAX_RENDER_SOURCE_PIXELS:
         return True
 
     scale = min(1, 384 / max(region.width, region.height))
     matrix = fitz.Matrix(scale, scale)
     sample = page.get_pixmap(matrix=matrix, clip=region, colorspace=fitz.csGRAY, alpha=False, annots=False)
-    for word in page.get_text("words"):
-        box = fitz.Rect(word[:4]) * rotation * matrix
-        mask = (box + (-1, -1, 1, 1)).irect & sample.irect
-        if not mask.is_empty:
-            sample.set_rect(mask, (255,))
 
-    # Printed forms have short runs of ink separated by light paper. A solid
+    # Printed forms have short runs of ink separated by paper. A solid
     # background, a blank raster or a border by itself is poor evidence for OCR.
-    samples = sample.samples
-    if sum(pixel >= 224 for pixel in samples) < len(samples) * 0.7:
+    # The absolute test: light paper (>= 224) and ink <= 223 on it.
+    absolute = fitz.Pixmap(sample, 0)  # a copy without alpha
+    _blank_words(absolute, page, matrix, white=True)
+    samples = absolute.samples
+    if sum(pixel >= 224 for pixel in samples) >= len(samples) * 0.7 and _has_adjoining_ink_rows(absolute):
+        return True
+
+    # The relative test: ink against the paper around it.
+    _blank_words(sample, page, matrix)
+    mask = _ink_mask(sample)
+    if _ink_share(mask, mask.irect) > MAX_INK_SHARE:
         return False
-    previous_row_has_ink_runs = False
-    for y in range(sample.height):
-        row = samples[y * sample.stride:y * sample.stride + sample.width]
-        has_ink_runs = len(_INK_RUN.findall(row)) >= 6
-        if previous_row_has_ink_runs and has_ink_runs:
-            return True
-        previous_row_has_ink_runs = has_ink_runs
-    return False
+    return _has_adjoining_ink_rows(mask)
 
 
 def run_early_quality_check(pdf_path: str, max_words: int | None = None) -> Tuple[bool, Dict[str, Any]]:
@@ -197,7 +307,9 @@ def run_early_quality_check(pdf_path: str, max_words: int | None = None) -> Tupl
       special characters, encoding corruption or fragmented text.
     - no_text_layer / sparse_text: a sparse page (none / few embedded words)
       with substantial printed-looking ink its words don't cover (outlined
-      text, a smaller pasted scan).
+      text, a smaller pasted scan, a small pasted image of 2+ lines of text).
+    Ink is judged against the paper around it (see _ink_mask), so grey or
+    off-white paper and uneven lighting don't hide a scan.
     Blank pages and short digital pages (cover, signature) are not flagged.
 
     Returns:
@@ -301,9 +413,10 @@ def _has_unread_text_ink(page: fitz.Page) -> bool:
     """Check a sparse page for printed-looking ink outside its embedded words.
 
     Catches what the raster check leaves: text drawn as vector outlines, and
-    scans pasted smaller than half the page. Blank pages, solid covers,
-    borders, logos, charts, signatures and ruled tables/forms score far below
-    the threshold.
+    scans pasted smaller than half the page (the smallest ones through
+    _small_image_has_text_lines). Blank pages, solid covers, borders, logos,
+    charts, photos, signatures and ruled tables/forms score far below the
+    threshold.
     """
     images = page.get_image_info()
     if sum(image["width"] * image["height"] for image in images) > MAX_RENDER_SOURCE_PIXELS:
@@ -312,37 +425,95 @@ def _has_unread_text_ink(page: fitz.Page) -> bool:
     scale = min(1, UNREAD_INK_RENDER_SIDE / max(page.rect.width, page.rect.height))
     matrix = fitz.Matrix(scale, scale)
     rendered = page.get_pixmap(matrix=matrix, colorspace=fitz.csGRAY, alpha=False, annots=False)
-    for word in page.get_text("words"):
-        box = fitz.Rect(word[:4]) * rotation * matrix
-        mask = (box + (-1, -1, 1, 1)).irect & rendered.irect
-        if not mask.is_empty:
-            rendered.set_rect(mask, (255,))
+    absolute = fitz.Pixmap(rendered, 0)  # copy; the absolute test: words white, ink <= 223
+    _blank_words(absolute, page, matrix, white=True)
+    _blank_words(rendered, page, matrix)
+    mask = _ink_mask(rendered)  # the relative test: ink against its paper
 
-    # Keep only ink that can be unread text: raster images, and filled
-    # vector paths that are not just rectangles or thin rules (outlined
-    # glyphs). Everything else (stroked rules, cell borders, form boxes,
-    # shading) stays white.
+    # Keep only ink that can be unread text: raster images (for the relative
+    # test, only those that are mostly paper, not photos), and filled vector
+    # paths that are not just rectangles or thin rules (outlined glyphs).
+    # Everything else (stroked rules, cell borders, form boxes, shading)
+    # stays white.
+    absolute_sample = fitz.Pixmap(fitz.csGRAY, rendered.irect, False)
+    absolute_sample.clear_with(255)
     sample = fitz.Pixmap(fitz.csGRAY, rendered.irect, False)
     sample.clear_with(255)
-    regions = [fitz.Rect(image["bbox"]) for image in images]
-    regions += [box for path in page.get_drawings() for box in _glyph_regions(path)]
-    for region in regions:
-        box = ((region * rotation * matrix) + (-1, -1, 1, 1)).irect & rendered.irect
+    for image in images:
+        box = ((fitz.Rect(image["bbox"]) * rotation * matrix) + (-1, -1, 1, 1)).irect & rendered.irect
         if not box.is_empty:
-            sample.copy(rendered, box)
+            absolute_sample.copy(absolute, box)
+            if _ink_share(mask, box) <= MAX_INK_SHARE:
+                sample.copy(mask, box)
+    for path in page.get_drawings():
+        for region in _glyph_regions(path):
+            box = ((region * rotation * matrix) + (-1, -1, 1, 1)).irect & rendered.irect
+            if not box.is_empty:
+                absolute_sample.copy(absolute, box)
+                sample.copy(mask, box)
 
-    samples = sample.samples
-    pairs = 0
-    previous_row_has_ink_runs = False
-    for y in range(sample.height):
-        row = samples[y * sample.stride:y * sample.stride + sample.width]
-        has_ink_runs = len(_INK_RUN.findall(row)) >= 6
-        if previous_row_has_ink_runs and has_ink_runs:
-            pairs += 1
-            if pairs >= MIN_UNREAD_TEXT_ROW_PAIRS:
-                return True
-        previous_row_has_ink_runs = has_ink_runs
+    if _count_adjoining_ink_rows(absolute_sample) >= MIN_UNREAD_TEXT_ROW_PAIRS:
+        return True
+    if _count_adjoining_ink_rows(sample) >= MIN_UNREAD_TEXT_ROW_PAIRS:
+        return True
+    return _small_image_has_text_lines(page, images, scale)
+
+
+def _small_image_has_text_lines(page: fitz.Page, images: list, page_scale: float) -> bool:
+    """Render each raster image under half the page on its own, sharper than
+    the whole-page pass, and look for MIN_IMAGE_TEXT_LINES lines of print.
+
+    At the whole-page resolution a few lines of a small pasted image of text
+    make too few ink rows to clear MIN_UNREAD_TEXT_ROW_PAIRS.
+    """
+    rotation = page.rotation_matrix
+    half_page = page.rect.get_area() / 2
+    candidates = []
+    for image in images:
+        box = fitz.Rect(image["bbox"]) * rotation & page.rect
+        if not box.is_empty and MIN_IMAGE_REGION_AREA <= box.get_area() < half_page:
+            candidates.append((box, image["width"] * image["height"]))
+    # Too much to decode again: hand the page to OCR rather than pass it.
+    if sum(source_pixels for _, source_pixels in candidates) > MAX_IMAGE_REGION_SOURCE_PIXELS:
+        return True
+
+    for box, source_pixels in candidates:
+        area = box.get_area()
+        native = math.sqrt(source_pixels / area)
+        scale = max(page_scale, min(IMAGE_REGION_RENDER_SCALE, native,
+                                    math.sqrt(MAX_IMAGE_REGION_RENDER_PIXELS / area)))
+        matrix = fitz.Matrix(scale, scale)
+        sample = page.get_pixmap(matrix=matrix, clip=box, colorspace=fitz.csGRAY, alpha=False, annots=False)
+        _blank_words(sample, page, matrix)
+        mask = _ink_mask(sample)
+        if _ink_share(mask, mask.irect) > MAX_INK_SHARE:
+            continue
+        if _count_text_lines(_rows_with_ink_runs(mask)) >= MIN_IMAGE_TEXT_LINES:
+            return True
     return False
+
+
+def _ink_share(mask: fitz.Pixmap, box: fitz.IRect) -> float:
+    """Share of the pixels of an ink mask inside `box` that are ink."""
+    crop = fitz.Pixmap(fitz.csGRAY, box, False)
+    crop.copy(mask, box)
+    samples = crop.samples
+    return samples.count(0) / len(samples) if samples else 0.0
+
+
+def _count_text_lines(rows: List[bool]) -> int:
+    """Bands of MIN_TEXT_LINE_ROWS+ consecutive rows that each cross 6+ ink
+    runs, separated by rows that don't: lines of print."""
+    lines = 0
+    band = 0
+    for has_ink_runs in rows + [False]:
+        if has_ink_runs:
+            band += 1
+            continue
+        if band >= MIN_TEXT_LINE_ROWS:
+            lines += 1
+        band = 0
+    return lines
 
 
 def _glyph_regions(path: dict) -> List[fitz.Rect]:
