@@ -1,4 +1,4 @@
-name: Verify PDF processor 50562568
+name: Verify PDF processor 51e82b87
 on:
   push:
     branches: ['checks/dense-inset-50562568']
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 50562568e3e1cba8d9b0c3a3ca583b49ab941952
+          ref: 51e82b87a1ea608052ad8b25eb277e3580f3b779
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
