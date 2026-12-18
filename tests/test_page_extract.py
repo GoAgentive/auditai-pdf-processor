@@ -178,3 +178,99 @@ def test_a_form_with_drawn_fields_is_cut_and_looks_the_same(tmp_path):
     cut = fitz.open("pdf", extract_pages(str(path), [2])[2])
     src = fitz.open(path)
     assert cut[0].get_pixmap(dpi=72).samples == src[1].get_pixmap(dpi=72).samples
+
+
+def _all_bytes(pdf: bytes) -> bytes:
+    """Every object of a PDF, streams decompressed (to look for content by value)."""
+    with fitz.open("pdf", pdf) as doc:
+        return doc.tobytes(expand=255) + b"".join(
+            (doc.xref_stream(x) or b"") for x in range(1, doc.xref_length()) if doc.xref_is_stream(x)
+        )
+
+
+def test_a_page_sharing_one_resources_dictionary_carries_only_its_own_image(tmp_path):
+    # Scanners and generators often give every page the same /Resources (or inherit it from
+    # the page tree): copying a page copied every page's scan with it.
+    doc = fitz.open()
+    for i, colour in enumerate([(255, 0, 0), (0, 0, 255)]):
+        page = doc.new_page()
+        pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 50, 50), False)
+        pix.set_rect(pix.irect, colour)
+        page.insert_image(fitz.Rect(50, 50, 300, 300), pixmap=pix)
+    base = tmp_path / "base.pdf"
+    doc.save(base)
+    doc = fitz.open(base)
+    images = [doc.get_page_images(i)[0] for i in range(2)]
+    shared = doc.get_new_xref()
+    xobjects = " ".join(f"/{img[7]}{i} {img[0]} 0 R" for i, img in enumerate(images))
+    doc.update_object(shared, f"<</XObject <<{xobjects}>> >>")
+    for i, page in enumerate(doc):
+        content = page.get_contents()[0]
+        doc.update_stream(content, doc.xref_stream(content).replace(f"/{images[i][7]} Do".encode(), f"/{images[i][7]}{i} Do".encode()))
+        doc.xref_set_key(page.xref, "Resources", f"{shared} 0 R")
+    path = tmp_path / "shared.pdf"
+    doc.save(path, garbage=0)
+    assert [len(fitz.open(path).get_page_images(i)) for i in range(2)] == [2, 2]
+
+    for page, colour in ((1, (255, 0, 0)), (2, (0, 0, 255))):
+        cut = fitz.open("pdf", extract_pages(str(path), [page])[page])
+        imgs = cut.get_page_images(0, full=True)
+        assert len(imgs) == 1
+        assert fitz.Pixmap(cut, imgs[0][0]).pixel(0, 0) == colour
+        src = fitz.open(path)
+        assert cut[0].get_pixmap(dpi=50).samples == src[page - 1].get_pixmap(dpi=50).samples
+
+
+def test_a_field_sharing_a_parent_with_another_page_carries_only_its_own_value(tmp_path):
+    doc = fitz.open()
+    for i in range(2):
+        page = doc.new_page()
+        page.insert_text((50, 80), f"PAGE{i + 1}_BODY")
+        widget = fitz.Widget()
+        widget.field_type = fitz.PDF_WIDGET_TYPE_TEXT
+        widget.field_name = f"amount{i + 1}"
+        widget.rect = fitz.Rect(50, 100, 300, 130)
+        widget.field_value = f"FILLED_VALUE_{i + 1}"
+        page.add_widget(widget)
+    flat = tmp_path / "flat.pdf"
+    doc.save(flat)
+    doc = fitz.open(flat)
+    kids = [next(doc[i].widgets()).xref for i in range(2)]
+    parent = doc.get_new_xref()
+    doc.update_object(parent, f"<</T (sec) /Kids [{kids[0]} 0 R {kids[1]} 0 R]>>")
+    for kid in kids:
+        doc.xref_set_key(kid, "Parent", f"{parent} 0 R")
+    doc.xref_set_key(doc.pdf_catalog(), "AcroForm/Fields", f"[{parent} 0 R]")
+    path = tmp_path / "hier.pdf"
+    doc.save(path, garbage=1)
+
+    raw = _all_bytes(extract_pages(str(path), [1])[1])
+    assert b"FILLED_VALUE_1" in raw or b"FILLED_VALUE_1".hex().encode() in raw.lower()
+    assert b"FILLED_VALUE_2" not in raw and b"FILLED_VALUE_2".hex().encode() not in raw.lower()
+    assert b"PAGE2_BODY" not in raw
+
+
+class FailingS3(FakeS3):
+    """Fails the put of one page; records deletes."""
+
+    def __init__(self, src, fail_key_suffix):
+        super().__init__(src)
+        self.fail = fail_key_suffix
+        self.deleted = []
+
+    def put_object(self, Bucket, Key, Body, ContentType):
+        if Key.endswith(self.fail):
+            raise RuntimeError("S3 unavailable")
+        super().put_object(Bucket, Key, Body, ContentType)
+
+    def delete_objects(self, Bucket, Delete):
+        self.deleted += [o["Key"] for o in Delete["Objects"]]
+        return {}
+
+
+def test_a_failed_upload_deletes_the_pages_already_written(tmp_path):
+    s3 = FailingS3(make_pdf(tmp_path / "doc.pdf"), "/page_3.pdf")
+    with pytest.raises(RuntimeError):
+        extract_pages_from_s3(s3, "in", "files/doc.pdf", [1, 2, 3], "out", "req-9")
+    written = sorted(k for (_, k) in s3.put)
+    assert written and sorted(s3.deleted) == written
