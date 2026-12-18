@@ -82,7 +82,7 @@ can OCR only those pages, when it needs their text:
 
 Pages are 1-based, and every page has a `structured_data` entry. Each `reason` is one of:
 
-- `scanned_image`: a page with fewer than 75 words that is covered by a large raster image with printed marks the words don't account for. Ink is judged against the image's own paper, so scans on grey or off-white paper, photographed pages and uneven lighting count.
+- `scanned_image`: a page with fewer than 75 words that is covered by a large raster image with printed marks the words don't account for. Ink is judged against the image's own paper, so scans on grey or off-white paper, photographed pages and uneven lighting count. On pages with 75 or more words, check up to two inset images covering 10% to under 50% of the page for at least four lines of unaccounted print. Skip this extra check above eight million total image pixels per page.
 - `no_text_layer`: a page with no words that has printed-looking ink, such as text drawn as vector outlines, or a smaller pasted image with two or more lines of text.
 - `sparse_text`: the same as `no_text_layer`, but the page has a few words.
 - `garbled_text`: the page's text is corrupted, for example binary "words", encoding failures or fragmented text.

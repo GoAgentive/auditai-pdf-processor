@@ -242,10 +242,17 @@ def _surrounding_paper(pix: fitz.Pixmap, box: fitz.IRect) -> int:
     return 255 if level < 0 else level
 
 
-def _rows_with_ink_runs(mask: fitz.Pixmap) -> List[bool]:
+def _rows_with_ink_runs(mask: fitz.Pixmap, *, skip_repeats: bool = False) -> List[bool]:
     """Per row: does it cross 6+ separate ink runs (a line of print does)."""
     samples, stride, width = mask.samples, mask.stride, mask.width
-    return [len(_INK_RUN.findall(samples[y * stride:y * stride + width])) >= 6 for y in range(mask.height)]
+    rows = []
+    previous = None
+    for y in range(mask.height):
+        row = samples[y * stride:y * stride + width]
+        # A ruled grid repeats the same vertical strokes between horizontal rules.
+        rows.append((not skip_repeats or row != previous) and len(_INK_RUN.findall(row)) >= 6)
+        previous = row
+    return rows
 
 
 def _has_unread_raster(page: fitz.Page) -> bool:
@@ -301,7 +308,7 @@ def run_early_quality_check(pdf_path: str, max_words: int | None = None) -> Tupl
 
     Otherwise passes and flags individual pages in `stats["page_flags"]`
     ({1-based page number: reason}). Reasons, in order of precedence:
-    - scanned_image: a sparse page whose visible raster (incl. adjoining
+    - scanned_image: a dense page with a substantial pasted scan, or a sparse page whose visible raster (incl. adjoining
       strips) carries printed marks outside the word boxes (#14's check).
     - garbled_text: long binary "words", repeated-letter runs, excessive
       special characters, encoding corruption or fragmented text.
@@ -325,6 +332,7 @@ def run_early_quality_check(pdf_path: str, max_words: int | None = None) -> Tupl
         page_count = len(doc)
         total_words = 0
         sparse_pages = []
+        dense_pages = []
         garbled_pages = set()
 
         for i in range(page_count):
@@ -360,6 +368,8 @@ def run_early_quality_check(pdf_path: str, max_words: int | None = None) -> Tupl
 
             if word_count < MIN_WORDS_PER_PAGE:
                 sparse_pages.append(i)
+            else:
+                dense_pages.append(i)
 
             if _is_garbled([str(w[4]) for w in words]):
                 garbled_pages.add(i)
@@ -397,6 +407,15 @@ def run_early_quality_check(pdf_path: str, max_words: int | None = None) -> Tupl
             if unread_ink:
                 has_words = bool(page.get_text("words"))
                 page_flags[index + 1] = OCR_REASON_SPARSE_TEXT if has_words else OCR_REASON_NO_TEXT_LAYER
+
+        for index in dense_pages:
+            if index in garbled_pages:
+                continue
+            try:
+                if _has_pasted_scan(doc[index]):
+                    page_flags[index + 1] = OCR_REASON_SCANNED_IMAGE
+            except (RuntimeError, ValueError) as exc:
+                logger.warning("Could not inspect pasted images on page %d: %s", index + 1, exc)
 
         for index in garbled_pages:
             page_flags.setdefault(index + 1, OCR_REASON_GARBLED_TEXT)
@@ -459,7 +478,28 @@ def _has_unread_text_ink(page: fitz.Page) -> bool:
     return _small_image_has_text_lines(page, images, scale)
 
 
-def _small_image_has_text_lines(page: fitz.Page, images: list, page_scale: float) -> bool:
+def _has_pasted_scan(page: fitz.Page) -> bool:
+    """Inspect substantial inset images only. Preserve the fast path for
+    ordinary digital pages, logos and full-page searchable scan backgrounds.
+    """
+    images = page.get_image_info()  # includes inline images
+    if not images or sum(i["width"] * i["height"] for i in images) > MAX_IMAGE_REGION_SOURCE_PIXELS:
+        return False
+
+    area = page.rect.get_area()
+    rotation = page.rotation_matrix
+    candidates = [
+        image for image in images
+        if area / 10 <= (fitz.Rect(image["bbox"]) * rotation & page.rect).get_area() < area / 2
+    ]
+    # Bound extra renders per dense page and require stronger evidence than
+    # on sparse pages. Existing word boxes are masked before counting lines.
+    candidates.sort(key=lambda i: fitz.Rect(i["bbox"]).get_area(), reverse=True)
+    return _small_image_has_text_lines(page, candidates[:2], 0.0, min_lines=4, skip_repeats=True)
+
+
+def _small_image_has_text_lines(page: fitz.Page, images: list, page_scale: float,
+                                min_lines: int = MIN_IMAGE_TEXT_LINES, *, skip_repeats: bool = False) -> bool:
     """Render each raster image under half the page on its own, sharper than
     the whole-page pass, and look for MIN_IMAGE_TEXT_LINES lines of print.
 
@@ -488,7 +528,7 @@ def _small_image_has_text_lines(page: fitz.Page, images: list, page_scale: float
         mask = _ink_mask(sample)
         if _ink_share(mask, mask.irect) > MAX_INK_SHARE:
             continue
-        if _count_text_lines(_rows_with_ink_runs(mask)) >= MIN_IMAGE_TEXT_LINES:
+        if _count_text_lines(_rows_with_ink_runs(mask, skip_repeats=skip_repeats)) >= min_lines:
             return True
     return False
 
