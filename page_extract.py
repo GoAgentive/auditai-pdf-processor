@@ -74,13 +74,28 @@ def page_pdf_bytes(doc: "fitz.Document", page: int) -> bytes:
     page. clean_contents(sanitize=True) rewrites the page's resources to what it actually
     draws. A form field's /Parent chain reaches its sibling fields on other pages, values
     included; bake() turns the page's fields into their drawn appearance and drops the chain.
-    garbage=3 then writes only what's left. As a last check, a page still carrying an image it
-    doesn't draw is refused rather than sent.
+    garbage=3 then writes only what's left. Annotations are baked too: their appearance streams
+    have resources of their own, which may point at the shared dictionary; once baked they are
+    page content and get cleaned like it. An annotation or field not shown on screen (Hidden or
+    NoView) stays out, as it does in the original. As a last check, a page still carrying an
+    image it doesn't draw is refused rather than sent.
+
+    A page that shows only part of what it holds (a CropBox smaller than the content: pages
+    split from a 2-up scan share one content stream and differ only by CropBox) is refused:
+    the cut would still hold the other half. See `_content_outside_crop`.
     """
     single = fitz.open()
     try:
         single.insert_pdf(doc, from_page=page - 1, to_page=page - 1, links=False, annots=True)
-        single.bake(annots=False, widgets=True)
+        reason = _content_outside_crop(single[0])
+        if reason:
+            raise PageExtractError(f"Pages not cut out: page {page} {reason}", "NotCuttable")
+        for xref in [x[0] for x in single[0].annot_xrefs()]:
+            kind, flags = single.xref_get_key(xref, "F")
+            flags = int(flags) if kind == "int" else 0
+            if flags & 32 and not flags & 2:  # NoView: hide it, so bake leaves it out
+                single.xref_set_key(xref, "F", str(flags | 2))
+        single.bake(annots=True, widgets=True)
         single[0].clean_contents(sanitize=True)
         data = single.tobytes(garbage=3, deflate=True)
     finally:
@@ -90,6 +105,46 @@ def page_pdf_bytes(doc: "fitz.Document", page: int) -> bytes:
             f"Pages not cut out: page {page} would carry images it doesn't draw", "NotCuttable"
         )
     return data
+
+
+# Content this far past the visible area (in points) counts as another page's.
+_CROP_SLACK = 2.0
+
+
+def _content_outside_crop(page: "fitz.Page") -> str | None:
+    """Why `page` (a disposable copy) holds content it doesn't show, or None. Checked only when
+    its CropBox is smaller than its MediaBox (otherwise nothing can lie outside what's shown).
+    MuPDF clips text, images and drawings to the CropBox, so the page is inspected with its
+    CropBox opened to the whole MediaBox, then put back."""
+    cropbox = fitz.Rect(page.cropbox)
+    if cropbox.contains(fitz.Rect(page.mediabox)):
+        return None
+    page.set_cropbox(page.mediabox)
+    try:
+        return _content_outside(page, cropbox)
+    finally:
+        page.set_cropbox(cropbox)
+
+
+def _content_outside(page: "fitz.Page", cropbox: "fitz.Rect") -> str | None:
+    shown = fitz.Rect(
+        cropbox.x0 - _CROP_SLACK, cropbox.y0 - _CROP_SLACK, cropbox.x1 + _CROP_SLACK, cropbox.y1 + _CROP_SLACK
+    )
+    # Text, images and drawings come back in unrotated coordinates, the CropBox's space
+    # (measured on rotated pages too).
+    for word in page.get_text("words"):
+        box = fitz.Rect(word[:4])
+        if not shown.contains(fitz.Point((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2)):
+            return "holds text outside the part of it that is shown"
+    for info in page.get_image_info():
+        box = fitz.Rect(info["bbox"])
+        if box.get_area() and (box & shown).get_area() < 0.9 * box.get_area():
+            return "holds an image extending outside the part of it that is shown"
+    for drawing in page.get_drawings():
+        box = fitz.Rect(drawing["rect"])
+        if not box.is_empty and not box.intersects(shown):
+            return "holds drawings outside the part of it that is shown"
+    return None
 
 
 def _undrawn_images(data: bytes) -> set:
@@ -114,7 +169,14 @@ def iter_pages(local_path: str, pages: Any) -> Iterator[Tuple[int, bytes]]:
         if reason:
             raise PageExtractError(f"Pages not cut out: {reason}", "NotCuttable")
         for page in wanted:
-            yield page, page_pdf_bytes(doc, page)
+            # A page that can't be cut safely is left out (the app reads it by link); the
+            # others are still cut.
+            try:
+                yield page, page_pdf_bytes(doc, page)
+            except PageExtractError as e:
+                if e.error_type != "NotCuttable":
+                    raise
+                logger.info("Page %d left out: %s", page, e)
 
 
 def extract_pages(local_path: str, pages: Any) -> Dict[int, bytes]:
@@ -155,6 +217,10 @@ def extract_pages_from_s3(
                     page_key = f"{prefix}/page_{page}.pdf"
                     uploads.append((page_key, pool.submit(put, page_key, data)))
                     written[str(page)] = page_key
+                    # Stop cutting as soon as an upload has failed.
+                    failed = next((f for _, f in uploads if f.done() and f.exception()), None)
+                    if failed:
+                        failed.result()
                     # Bound memory: wait for the oldest uploads before cutting further ahead.
                     while sum(not f.done() for _, f in uploads) >= UPLOAD_WORKERS * 2:
                         next(f for _, f in uploads if not f.done()).result()

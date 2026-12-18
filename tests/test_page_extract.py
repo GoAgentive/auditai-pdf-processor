@@ -274,3 +274,115 @@ def test_a_failed_upload_deletes_the_pages_already_written(tmp_path):
         extract_pages_from_s3(s3, "in", "files/doc.pdf", [1, 2, 3], "out", "req-9")
     written = sorted(k for (_, k) in s3.put)
     assert written and sorted(s3.deleted) == written
+
+
+def _two_coloured_images(tmp_path):
+    """A 2-page PDF, page 1 drawing a red image and page 2 a blue one."""
+    doc = fitz.open()
+    for colour in [(255, 0, 0), (0, 0, 255)]:
+        page = doc.new_page()
+        pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 50, 50), False)
+        pix.set_rect(pix.irect, colour)
+        page.insert_image(fitz.Rect(50, 50, 300, 300), pixmap=pix)
+    path = tmp_path / "two.pdf"
+    doc.save(path)
+    return path
+
+
+def _image_colours(pdf: bytes) -> set:
+    with fitz.open("pdf", pdf) as doc:
+        colours = set()
+        for xref in range(1, doc.xref_length()):
+            if doc.xref_get_key(xref, "Subtype") == ("name", "/Image"):
+                colours.add(fitz.Pixmap(doc, xref).pixel(0, 0))
+        return colours
+
+
+def test_an_annotation_whose_appearance_lists_another_pages_image_carries_only_its_own(tmp_path):
+    path = _two_coloured_images(tmp_path)
+    doc = fitz.open(path)
+    blue = doc.get_page_images(1)[0][0]
+    annot = doc[0].add_rect_annot(fitz.Rect(320, 320, 400, 400))
+    annot.update()
+    ap = int(doc.xref_get_key(annot.xref, "AP/N")[1].split()[0])
+    doc.xref_set_key(ap, "Resources", f"<</XObject <</Blue {blue} 0 R>>>>")
+    leaky = tmp_path / "annot.pdf"
+    doc.save(leaky)
+
+    cut = extract_pages(str(leaky), [1])[1]
+    assert _image_colours(cut) == {(255, 0, 0)}
+    src = fitz.open(leaky)
+    assert fitz.open("pdf", cut)[0].get_pixmap(dpi=50).samples == src[0].get_pixmap(dpi=50).samples
+
+
+def test_a_page_cropped_out_of_a_wider_sheet_is_not_cut(tmp_path):
+    # Splitting a 2-up scan by CropBox leaves both halves in each page's content: a cut page
+    # would carry the other half. Such pages are left out (read by link); the rest are cut.
+    doc = fitz.open()
+    sheet = doc.new_page(width=1224, height=792)
+    sheet.insert_text((100, 100), "LEFT_PAGE_TEXT")
+    sheet.insert_text((700, 100), "RIGHT_PAGE_SECRET")
+    doc.new_page().insert_text((100, 100), "ORDINARY PAGE")
+    doc[0].set_cropbox(fitz.Rect(0, 0, 612, 792))
+    path = tmp_path / "spread.pdf"
+    doc.save(path)
+
+    cut = extract_pages(str(path), [1, 2])
+    assert list(cut) == [2]
+    assert b"RIGHT_PAGE_SECRET" not in _all_bytes(cut[2])
+
+
+@pytest.mark.parametrize("rotation", [90, 180, 270])
+def test_a_rotated_page_cropped_out_of_a_wider_sheet_is_not_cut(tmp_path, rotation):
+    doc = fitz.open()
+    sheet = doc.new_page(width=1224, height=792)
+    sheet.insert_text((100, 100), "LEFT")
+    sheet.insert_text((700, 100), "RIGHT_PAGE_SECRET")
+    sheet.set_cropbox(fitz.Rect(0, 0, 612, 792))
+    sheet.set_rotation(rotation)
+    path = tmp_path / "spread.pdf"
+    doc.save(path)
+    assert extract_pages(str(path), [1]) == {}
+
+
+def test_a_slightly_cropped_page_is_still_cut(tmp_path):
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    page.insert_text((100, 100), "INSIDE THE CROP")
+    page.set_cropbox(fitz.Rect(10, 10, 602, 782))
+    path = tmp_path / "trim.pdf"
+    doc.save(path)
+    assert list(extract_pages(str(path), [1])) == [1]
+
+
+def test_a_field_not_shown_on_screen_stays_out_of_the_cut(tmp_path):
+    doc = fitz.open()
+    page = doc.new_page()
+    for name, value, y in (("shown", "VISIBLE_VALUE", 100), ("print_only", "NOVIEW_VALUE", 150)):
+        widget = fitz.Widget()
+        widget.field_type = fitz.PDF_WIDGET_TYPE_TEXT
+        widget.field_name = name
+        widget.field_value = value
+        widget.rect = fitz.Rect(50, y, 300, y + 30)
+        page.add_widget(widget)
+    noview = [w.xref for w in page.widgets() if w.field_name == "print_only"][0]
+    doc.xref_set_key(noview, "F", "36")  # Print + NoView
+    path = tmp_path / "noview.pdf"
+    doc.save(path)
+
+    cut = fitz.open("pdf", extract_pages(str(path), [1])[1])
+    text = cut[0].get_text()
+    assert "VISIBLE_VALUE" in text and "NOVIEW_VALUE" not in text
+
+
+def test_cutting_stops_soon_after_an_upload_fails(tmp_path):
+    doc = fitz.open()
+    for i in range(60):
+        doc.new_page().insert_text((72, 72), f"page {i + 1}")
+    path = tmp_path / "long.pdf"
+    doc.save(path)
+    s3 = FailingS3(str(path), "/page_3.pdf")
+    with pytest.raises(RuntimeError):
+        extract_pages_from_s3(s3, "in", "files/long.pdf", list(range(1, 61)), "out", "req-10")
+    assert len(s3.put) < 30
+    assert sorted(s3.deleted) == sorted(k for (_, k) in s3.put)
