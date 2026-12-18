@@ -7,6 +7,7 @@ Thin entry point that orchestrates:
 """
 
 import json
+import time
 import boto3
 import fitz
 import logging
@@ -336,7 +337,13 @@ def lambda_handler(event, context):
                     "body": json.dumps({"error": "extract_pages needs output_bucket and request_id"}),
                 }
             try:
-                result = extract_pages_from_s3(s3_client, bucket, key, body.get("pages"), output_bucket, request_id)
+                # Stop cutting 45 s before the Lambda's own timeout: in-flight uploads finish and
+                # the pages done are handed back (the rest go by link).
+                remaining_ms = context.get_remaining_time_in_millis() if context and hasattr(context, "get_remaining_time_in_millis") else None
+                deadline = time.monotonic() + remaining_ms / 1000 - 45 if remaining_ms else None
+                result = extract_pages_from_s3(
+                    s3_client, bucket, key, body.get("pages"), output_bucket, request_id, deadline
+                )
             except PageExtractError as e:
                 return {"statusCode": 400, "body": json.dumps({"success": False, "error": str(e), "error_type": e.error_type})}
             return {

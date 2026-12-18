@@ -9,6 +9,7 @@ the other pages' text and images are not in its bytes.
 import hashlib
 import logging
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, Iterator, List, Tuple
 
@@ -84,6 +85,11 @@ def page_pdf_bytes(doc: "fitz.Document", page: int) -> bytes:
     split from a 2-up scan share one content stream and differ only by CropBox) is refused:
     the cut would still hold the other half. See `_content_outside_shown`.
     """
+    # Prune the source page's resources to what it draws before copying: with one Resources
+    # dictionary shared by every page, each copy would otherwise drag in every page's images
+    # (work and memory growing with the square of the page count). `doc` is the disposable
+    # local copy; this changes nothing the page shows.
+    doc[page - 1].clean_contents(sanitize=True)
     single = fitz.open()
     try:
         single.insert_pdf(doc, from_page=page - 1, to_page=page - 1, links=False, annots=True)
@@ -98,6 +104,13 @@ def page_pdf_bytes(doc: "fitz.Document", page: int) -> bytes:
             flags = int(flags) if kind == "int" else 0
             if flags & 32 and not flags & 2:  # NoView: hide it, so bake leaves it out
                 single.xref_set_key(xref, "F", str(flags | 2))
+            # Invisible (1): MuPDF hides any such annotation, but the spec applies it only to
+            # non-standard types, so other viewers show it. Not cut rather than guess.
+            if flags & 1 and not flags & 2:
+                raise PageExtractError(
+                    f"Pages not cut out: page {page} has an annotation viewers disagree on showing",
+                    "NotCuttable",
+                )
             # NoRotate keeps an annotation upright on a rotated page; baked, it would turn with
             # the page and look different.
             if flags & 16 and not flags & 2 and single[0].rotation:
@@ -117,10 +130,12 @@ def page_pdf_bytes(doc: "fitz.Document", page: int) -> bytes:
     return data
 
 
-# Content this far past the visible area (in points) counts as another page's.
+# Text or an image reaching this far past the visible area (in points) is hidden content.
 _CROP_SLACK = 2.0
-# An image or path counts as another page's when more than this share of it lies outside.
-_OUTSIDE_SHARE = 0.1
+# Drawn shapes may run off the edge by a print bleed (1/8 inch): backgrounds and rules are
+# often drawn past the page, and a bleed hides nothing. A shape spanning both halves of a sheet
+# still reaches far past it.
+_BLEED = 9.0
 
 
 def _content_outside_shown(page: "fitz.Page") -> str | None:
@@ -131,25 +146,26 @@ def _content_outside_shown(page: "fitz.Page") -> str | None:
     (by CropBox, or by MediaBox as pypdf's recipe does) share one content stream: a cut page
     would carry the other half. get_bboxlog() lists every drawing operation unclipped,
     relative to the visible area's top-left corner and unrotated, so each is checked against
-    that area: text outside it, or an image, path or shading lying more than a tenth outside,
-    means the page holds another page's content."""
+    that area. Anything reaching past it (more than a rounding margin) leaves the page out:
+    content hidden by the crop, even a sliver (a strip cropped off to hide an account number),
+    is still in the content stream and would go along. A text block's box covers all its
+    characters, so a block holding lines from both halves of a sheet reaches past it too."""
     shown = page.rect * page.derotation_matrix
     width, height = abs(shown.width), abs(shown.height)
     shown = fitz.Rect(-_CROP_SLACK, -_CROP_SLACK, width + _CROP_SLACK, height + _CROP_SLACK)
+    bleed = fitz.Rect(-_BLEED, -_BLEED, width + _BLEED, height + _BLEED)
     for kind, bbox in page.get_bboxlog():
         if kind.startswith("clip") or kind.startswith("end") or kind.startswith("pop"):
             continue
         box = fitz.Rect(bbox)
         if box.is_infinite:
             return "draws over an unbounded area"
-        if "text" in kind:
-            centre = fitz.Point((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2)
-            if not shown.contains(centre):
-                return "holds text outside the part of it that is shown"
-            continue
-        padded = fitz.Rect(box.x0 - 0.5, box.y0 - 0.5, box.x1 + 0.5, box.y1 + 0.5)
-        if (padded & shown).get_area() < (1 - _OUTSIDE_SHARE) * padded.get_area():
-            return f"holds content ({kind}) outside the part of it that is shown"
+        if box.is_empty and box.width <= 0 and box.height <= 0 and box.x0 == box.x1 == 0:
+            continue  # nothing drawn
+        drawn_shape = kind.endswith("-path") or kind.endswith("-shade")
+        if not (bleed if drawn_shape else shown).contains(box):
+            what = "text" if "text" in kind else f"content ({kind})"
+            return f"holds {what} outside the part of it that is shown"
     return None
 
 
@@ -201,11 +217,17 @@ def extract_pages_from_s3(
     pages: Any,
     output_bucket: str,
     request_id: str,
+    deadline: float | None = None,
 ) -> Dict[str, Any]:
     """Downloads the PDF, writes each page asked for to
     `_lambda_results/<request_id>/<hash>/pages/page_<n>.pdf` in `output_bucket`, and returns
     `{"success": True, "output_bucket", "pages": {"<n>": key}}`, or `{"success": False,
-    "error", "error_type"}`. The app reads each page's bytes, sends them to OCR, then deletes them."""
+    "error", "error_type"}`. The app reads each page's bytes, sends them to OCR, then deletes them.
+
+    `deadline` (a time.monotonic() value): cutting stops there and the pages done so far are
+    returned (`"truncated": true`), so a slow file never runs into the Lambda's timeout, which
+    would kill the run before it could hand back or delete what it wrote. The app reads the
+    pages left out by link."""
     validate_pages(pages)
     local_path = f"/tmp/extract-{hashlib.md5(f'{request_id}/{key}'.encode()).hexdigest()[:12]}.pdf"
     try:
@@ -219,7 +241,11 @@ def extract_pages_from_s3(
 
         try:
             with ThreadPoolExecutor(max_workers=UPLOAD_WORKERS) as pool:
+                truncated = False
                 for page, data in iter_pages(local_path, pages):
+                    if deadline is not None and time.monotonic() > deadline:
+                        truncated = True
+                        break
                     page_key = f"{prefix}/page_{page}.pdf"
                     uploads.append((page_key, pool.submit(put, page_key, data)))
                     written[str(page)] = page_key
@@ -235,12 +261,16 @@ def extract_pages_from_s3(
         except Exception as e:
             # Nothing is handed back, so nothing written may stay behind: a cut page is a copy of
             # the client's page.
-            _delete_keys(s3_client, output_bucket, [k for k, f in uploads if f.done() and not f.exception()])
+            # Every key attempted: a put that raised may still have stored its object.
+            _delete_keys(s3_client, output_bucket, [k for k, _ in uploads])
             if isinstance(e, PageExtractError):
                 return {"success": False, "error": str(e), "error_type": e.error_type}
             raise
-        logger.info("Extracted %d page(s) of %s to %s", len(written), key, prefix)
-        return {"success": True, "output_bucket": output_bucket, "pages": written}
+        logger.info("Extracted %d page(s) of %s to %s%s", len(written), key, prefix, " (stopped at the time limit)" if truncated else "")
+        result = {"success": True, "output_bucket": output_bucket, "pages": written}
+        if truncated:
+            result["truncated"] = True
+        return result
     finally:
         if os.path.exists(local_path):
             os.remove(local_path)

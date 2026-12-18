@@ -272,8 +272,10 @@ def test_a_failed_upload_deletes_the_pages_already_written(tmp_path):
     s3 = FailingS3(make_pdf(tmp_path / "doc.pdf"), "/page_3.pdf")
     with pytest.raises(RuntimeError):
         extract_pages_from_s3(s3, "in", "files/doc.pdf", [1, 2, 3], "out", "req-9")
-    written = sorted(k for (_, k) in s3.put)
-    assert written and sorted(s3.deleted) == written
+    written = {k for (_, k) in s3.put}
+    failed = {k for k in s3.deleted if k.endswith("/page_3.pdf")}
+    # Every page attempted is deleted, the failed one too (its put may have stored it).
+    assert written and failed and set(s3.deleted) == written | failed
 
 
 def _two_coloured_images(tmp_path):
@@ -385,7 +387,8 @@ def test_cutting_stops_soon_after_an_upload_fails(tmp_path):
     with pytest.raises(RuntimeError):
         extract_pages_from_s3(s3, "in", "files/long.pdf", list(range(1, 61)), "out", "req-10")
     assert len(s3.put) < 30
-    assert sorted(s3.deleted) == sorted(k for (_, k) in s3.put)
+    assert set(s3.deleted) >= {k for (_, k) in s3.put}
+    assert any(k.endswith("/page_3.pdf") for k in s3.deleted)
 
 
 def test_a_page_whose_media_box_does_not_start_at_zero_is_cut(tmp_path):
@@ -448,3 +451,95 @@ def test_a_rotated_page_with_an_upright_annotation_is_not_cut(tmp_path):
     assert extract_pages(str(path), [1]) == {}
     saved = fitz.open(path)
     assert saved[0].first_annot.flags & 16
+
+
+def test_a_text_block_spanning_both_halves_of_a_sheet_is_not_cut(tmp_path):
+    # OCR text layers often put a whole sheet in one text object: its centre lies in the shown
+    # half while lines of the hidden half travel with it.
+    doc = fitz.open()
+    sheet = doc.new_page(width=612, height=792)
+    font = sheet.insert_font(fontname="F1", fontbuffer=fitz.Font("helv").buffer)
+    content = b"BT /F1 10 Tf 3 Tr 100 300 Td (LEFTWORDS) Tj 210 0 Td (RIGHTSECRET) Tj ET"
+    xref = doc.get_new_xref()
+    doc.update_object(xref, "<<>>")
+    doc.update_stream(xref, content)
+    doc.xref_set_key(sheet.xref, "Contents", f"{xref} 0 R")
+    sheet.set_cropbox(fitz.Rect(0, 0, 306, 792))
+    path = tmp_path / "ocr2up.pdf"
+    doc.save(path)
+    assert extract_pages(str(path), [1]) == {}
+
+
+def test_a_strip_cropped_off_a_scan_is_not_cut(tmp_path):
+    # Cropping off a strip (to hide an account number) leaves it in the embedded image.
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 61, 79), False)
+    pix.set_rect(pix.irect, (255, 255, 255))
+    pix.set_rect(fitz.IRect(0, 73, 61, 79), (255, 0, 0))
+    page.insert_image(page.rect, pixmap=pix)
+    page.set_cropbox(fitz.Rect(0, 0, 612, 722))
+    path = tmp_path / "strip.pdf"
+    doc.save(path)
+    assert extract_pages(str(path), [1]) == {}
+
+
+def test_an_annotation_flagged_invisible_leaves_the_page_out(tmp_path):
+    doc = fitz.open()
+    page = doc.new_page()
+    annot = page.add_freetext_annot(fitz.Rect(72, 72, 300, 100), "SHOWN BY SOME VIEWERS")
+    annot.set_flags(fitz.PDF_ANNOT_IS_INVISIBLE | fitz.PDF_ANNOT_IS_PRINT)
+    annot.update()
+    path = tmp_path / "invisible.pdf"
+    doc.save(path)
+    assert extract_pages(str(path), [1]) == {}
+
+
+def test_a_background_drawn_a_little_past_the_edge_is_still_cut(tmp_path):
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    page.draw_rect(fitz.Rect(-5, -5, 600, 300), color=None, fill=(0.9, 0.9, 0.9))
+    page.insert_text((72, 72), "HEADER ON A BLEED BACKGROUND")
+    path = tmp_path / "bleed.pdf"
+    doc.save(path)
+    assert list(extract_pages(str(path), [1])) == [1]
+
+
+def test_cutting_stops_at_the_deadline_and_returns_the_pages_done(tmp_path):
+    s3 = FakeS3(make_pdf(tmp_path / "doc.pdf"))
+    result = extract_pages_from_s3(s3, "in", "files/doc.pdf", [1, 2, 3], "out", "req-11", deadline=0.0)
+    assert result == {"success": True, "output_bucket": "out", "pages": {}, "truncated": True}
+
+
+def test_a_shared_resources_file_is_cut_in_time_linear_in_its_pages(tmp_path):
+    import time as _time
+
+    def shared_file(n):
+        doc = fitz.open()
+        for _ in range(n):
+            page = doc.new_page()
+            pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 100, 100), False)
+            page.insert_image(fitz.Rect(50, 50, 300, 300), pixmap=pix)
+        images = [(doc.get_page_images(i)[0][0], i) for i in range(n)]
+        shared = doc.get_new_xref()
+        doc.update_object(shared, "<</XObject <<" + " ".join(f"/I{i} {x} 0 R" for x, i in images) + ">>>>")
+        for x, i in images:
+            content = doc.get_new_xref()
+            doc.update_object(content, "<<>>")
+            doc.update_stream(content, f"q 250 0 0 250 50 492 cm /I{i} Do Q".encode())
+            doc.xref_set_key(doc[i].xref, "Contents", f"{content} 0 R")
+            doc.xref_set_key(doc[i].xref, "Resources", f"{shared} 0 R")
+        path = tmp_path / f"shared{n}.pdf"
+        doc.save(path, garbage=3)
+        return path
+
+    timings = {}
+    for n in (20, 80):
+        path = shared_file(n)
+        start = _time.perf_counter()
+        cut = extract_pages(str(path), list(range(1, n + 1)))
+        timings[n] = _time.perf_counter() - start
+        assert len(cut) == n
+        assert all(len(fitz.open("pdf", b).get_page_images(0, full=True)) == 1 for b in cut.values())
+    # 4x the pages: linear is ~4x; the old quadratic copying was ~16x.
+    assert timings[80] < timings[20] * 9
