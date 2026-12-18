@@ -338,7 +338,7 @@ def lambda_handler(event, context):
             try:
                 result = extract_pages_from_s3(s3_client, bucket, key, body.get("pages"), output_bucket, request_id)
             except PageExtractError as e:
-                return {"statusCode": 400, "body": json.dumps({"success": False, "error": str(e), "error_type": "InvalidPages"})}
+                return {"statusCode": 400, "body": json.dumps({"success": False, "error": str(e), "error_type": e.error_type})}
             return {
                 "statusCode": 200 if result.get("success") else 422,
                 "headers": {"Content-Type": "application/json"},

@@ -22,6 +22,30 @@ MAX_PAGES = 500
 class PageExtractError(ValueError):
     """A request this module refuses: says why, never with the document's content."""
 
+    def __init__(self, message: str, error_type: str = "InvalidPages"):
+        super().__init__(message)
+        self.error_type = error_type
+
+
+def document_level_rendering(doc: "fitz.Document") -> str | None:
+    """Why a page of `doc` would look different cut out on its own, or None.
+
+    A page's own objects travel with it (inherited rotation, size and resources are copied
+    onto it), but two settings that change how a page LOOKS live in the document catalog and
+    don't: optional content (layers), whose default on/off state is the document's, so a
+    hidden layer shows once cut out; and a form that asks the viewer to draw its fields
+    (AcroForm /NeedAppearances), whose fields would come out blank. Such a file is OCR'd
+    whole, as before.
+    """
+    catalog = doc.pdf_catalog()
+    if catalog <= 0:
+        return None
+    if doc.xref_get_key(catalog, "OCProperties")[0] != "null":
+        return "the PDF has layers (optional content) whose visibility is set for the whole document"
+    if doc.xref_get_key(catalog, "AcroForm/NeedAppearances") == ("bool", "true"):
+        return "the PDF's form fields are drawn by the viewer (NeedAppearances)"
+    return None
+
 
 def validate_pages(pages: Any, page_count: int | None = None) -> List[int]:
     """1-based page numbers, each once, in order. Refuses anything else."""
@@ -58,8 +82,13 @@ def extract_pages(local_path: str, pages: Any) -> Dict[int, bytes]:
     the document can't answer (a password, a page past its end)."""
     with fitz.open(local_path) as doc:
         if doc.needs_pass:
-            raise PageExtractError("File may be password protected: the PDF requires a password to open")
+            raise PageExtractError(
+                "File may be password protected: the PDF requires a password to open", "EncryptedPdf"
+            )
         wanted = validate_pages(pages, doc.page_count)
+        reason = document_level_rendering(doc)
+        if reason:
+            raise PageExtractError(f"Pages not cut out: {reason}", "NotCuttable")
         return {page: page_pdf_bytes(doc, page) for page in wanted}
 
 
@@ -82,8 +111,7 @@ def extract_pages_from_s3(
         try:
             extracted = extract_pages(local_path, pages)
         except PageExtractError as e:
-            error_type = "EncryptedPdf" if "password" in str(e) else "InvalidPages"
-            return {"success": False, "error": str(e), "error_type": error_type}
+            return {"success": False, "error": str(e), "error_type": e.error_type}
         prefix = f"_lambda_results/{request_id}/{hashlib.md5(key.encode()).hexdigest()[:12]}/pages"
         written: Dict[str, str] = {}
         for page, data in extracted.items():

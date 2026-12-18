@@ -10,7 +10,7 @@ import fitz
 import pytest
 
 import page_extract
-from page_extract import PageExtractError, extract_pages, extract_pages_from_s3, validate_pages
+from page_extract import page_pdf_bytes, PageExtractError, extract_pages, extract_pages_from_s3, validate_pages
 
 
 def make_pdf(path, pages=3):
@@ -113,3 +113,68 @@ def test_handler_routes_extract_pages(tmp_path, monkeypatch):
 
     missing = index.lambda_handler({**event, "output_bucket": None}, None)
     assert missing["statusCode"] == 400
+
+
+def _three_pages():
+    doc = fitz.open()
+    for i in range(3):
+        doc.new_page(width=300, height=400).insert_text((40, 60), f"PAGE {i + 1} BODY")
+    return doc
+
+
+def test_inherited_rotation_and_size_travel_with_the_page():
+    doc = _three_pages()
+    pages_xref = int(doc.xref_get_key(doc.pdf_catalog(), "Pages")[1].split()[0])
+    for page in doc:
+        doc.xref_set_key(page.xref, "Rotate", "null")
+        doc.xref_set_key(page.xref, "MediaBox", "null")
+    doc.xref_set_key(pages_xref, "Rotate", "90")
+    doc.xref_set_key(pages_xref, "MediaBox", "[0 0 500 700]")
+    doc = fitz.open("pdf", doc.tobytes())
+    cut = fitz.open("pdf", page_pdf_bytes(doc, 2))
+    assert cut[0].rotation == 90
+    assert tuple(cut[0].mediabox) == (0, 0, 500, 700)
+
+
+def test_a_pdf_with_layers_is_not_cut(tmp_path):
+    # A layer the document hides would show once the page is cut out: OCR would read text
+    # nobody sees. Such a file is refused, and the app reads it whole.
+    doc = _three_pages()
+    ocg = doc.add_ocg("Draft", on=False)
+    doc[1].insert_text((40, 120), "HIDDEN LAYER TEXT", oc=ocg)
+    path = tmp_path / "layers.pdf"
+    doc.save(path)
+    with pytest.raises(PageExtractError) as e:
+        extract_pages(str(path), [2])
+    assert e.value.error_type == "NotCuttable"
+
+
+def test_a_form_the_viewer_draws_is_not_cut(tmp_path):
+    doc = _three_pages()
+    widget = fitz.Widget()
+    widget.field_type = fitz.PDF_WIDGET_TYPE_TEXT
+    widget.field_name = "amount"
+    widget.field_value = "1,234.56"
+    widget.rect = fitz.Rect(40, 150, 200, 175)
+    doc[1].add_widget(widget)
+    doc.xref_set_key(doc.pdf_catalog(), "AcroForm/NeedAppearances", "true")
+    path = tmp_path / "form.pdf"
+    doc.save(path)
+    with pytest.raises(PageExtractError) as e:
+        extract_pages(str(path), [2])
+    assert e.value.error_type == "NotCuttable"
+
+
+def test_a_form_with_drawn_fields_is_cut_and_looks_the_same(tmp_path):
+    doc = _three_pages()
+    widget = fitz.Widget()
+    widget.field_type = fitz.PDF_WIDGET_TYPE_TEXT
+    widget.field_name = "amount"
+    widget.field_value = "1,234.56"
+    widget.rect = fitz.Rect(40, 150, 200, 175)
+    doc[1].add_widget(widget)
+    path = tmp_path / "form.pdf"
+    doc.save(path)
+    cut = fitz.open("pdf", extract_pages(str(path), [2])[2])
+    src = fitz.open(path)
+    assert cut[0].get_pixmap(dpi=72).samples == src[1].get_pixmap(dpi=72).samples
