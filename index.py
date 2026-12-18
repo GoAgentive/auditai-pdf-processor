@@ -28,6 +28,7 @@ from extraction import (
     build_graphics_only_data,
 )
 from s3_output import should_use_s3_output, write_results_to_s3
+from page_extract import PageExtractError, extract_pages_from_s3
 
 # Configure logging — AWS Lambda pre-configures the root logger,
 # so basicConfig() is a no-op. Explicitly set the level instead.
@@ -254,6 +255,16 @@ def lambda_handler(event, context):
         "max_words": 500000  (optional, per-file word ceiling; 0 disables; defaults to OCR_MAX_WORDS_PER_FILE)
     }
 
+    Or, for on-demand OCR (page_extract.py):
+    {
+        "operation": "extract_pages",
+        "s3_path": "s3://bucket-name/path/to/file.pdf",
+        "pages": [3, 7],
+        "output_bucket": "bucket-name",
+        "request_id": "unique-id"
+    }
+    → {"success": true, "output_bucket": ..., "pages": {"3": "<key>", "7": "<key>"}}
+
     Graphics modes:
     - "none": Extract text/markdown only, no graphics (default)
     - "full": Extract text/markdown + graphics
@@ -316,6 +327,23 @@ def lambda_handler(event, context):
             }
 
         bucket, key = path_parts
+
+        # On-demand OCR: the pages asked for, each as a PDF of its own in the output bucket.
+        if body.get("operation") == "extract_pages":
+            if not output_bucket or not request_id:
+                return {
+                    "statusCode": 400,
+                    "body": json.dumps({"error": "extract_pages needs output_bucket and request_id"}),
+                }
+            try:
+                result = extract_pages_from_s3(s3_client, bucket, key, body.get("pages"), output_bucket, request_id)
+            except PageExtractError as e:
+                return {"statusCode": 400, "body": json.dumps({"success": False, "error": str(e), "error_type": "InvalidPages"})}
+            return {
+                "statusCode": 200 if result.get("success") else 422,
+                "headers": {"Content-Type": "application/json"},
+                "body": json.dumps(result),
+            }
 
         result = process_pdf_from_s3(bucket, key, graphics_mode, output_bucket, request_id, max_words)
 
