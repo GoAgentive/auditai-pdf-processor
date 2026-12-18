@@ -1,0 +1,23 @@
+index.py
+  s_63621ef189c48f::t_16fcfa35c172bc 341
+page_extract.py
+  s_63621ef189c48f::t_e5da2234e3b1f1 25-48,85-87,89-91,114
+tests/test_page_extract.py
+  s_63621ef189c48f::t_8663c7c90ed72c 13,116-180
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0193b1e9e2d5cf65c219833893dfbf5682797880",
+  "prompts": {},
+  "sessions": {
+    "s_63621ef189c48f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7b002b49-7ed6-4435-b592-f54f76bd38d5",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Nathan-Agentive <Nathan@goagentive.com>"
+    }
+  }
+}
