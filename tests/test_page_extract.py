@@ -386,3 +386,65 @@ def test_cutting_stops_soon_after_an_upload_fails(tmp_path):
         extract_pages_from_s3(s3, "in", "files/long.pdf", list(range(1, 61)), "out", "req-10")
     assert len(s3.put) < 30
     assert sorted(s3.deleted) == sorted(k for (_, k) in s3.put)
+
+
+def test_a_page_whose_media_box_does_not_start_at_zero_is_cut(tmp_path):
+    doc = fitz.open()
+    doc.new_page()
+    doc.xref_set_key(doc[0].xref, "MediaBox", "[100 100 712 892]")
+    path = tmp_path / "offset.pdf"
+    doc.save(path)
+    doc = fitz.open(path)
+    doc[0].insert_text((50, 50), "INSIDE")
+    doc.saveIncr()
+    assert list(extract_pages(str(path), [1])) == [1]
+
+
+def test_a_crop_box_larger_than_the_media_box_is_cut(tmp_path):
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text((72, 72), "A4 MEDIA")
+    doc.xref_set_key(page.xref, "CropBox", "[0 0 612 900]")
+    path = tmp_path / "bigcrop.pdf"
+    doc.save(path)
+    assert list(extract_pages(str(path), [1])) == [1]
+
+
+def test_a_page_split_out_of_a_wider_sheet_by_media_box_is_not_cut(tmp_path):
+    # pypdf's 2-up split recipe sets each half's MediaBox: CropBox == MediaBox, but the content
+    # stream still holds both halves.
+    doc = fitz.open()
+    sheet = doc.new_page(width=1224, height=792)
+    sheet.insert_text((100, 100), "LEFT")
+    sheet.insert_text((700, 100), "RIGHT_SECRET")
+    doc.xref_set_key(sheet.xref, "MediaBox", "[0 0 612 792]")
+    path = tmp_path / "mbsplit.pdf"
+    doc.save(path)
+    assert extract_pages(str(path), [1]) == {}
+
+
+def test_one_path_spanning_both_halves_is_not_cut(tmp_path):
+    doc = fitz.open()
+    sheet = doc.new_page(width=1224, height=792)
+    shape = sheet.new_shape()
+    for x in range(100, 1100, 20):
+        shape.draw_rect(fitz.Rect(x, 100, x + 10, 110))
+    shape.finish(fill=(0, 0, 0))
+    shape.commit()
+    sheet.set_cropbox(fitz.Rect(0, 0, 612, 792))
+    path = tmp_path / "path.pdf"
+    doc.save(path)
+    assert extract_pages(str(path), [1]) == {}
+
+
+def test_a_rotated_page_with_an_upright_annotation_is_not_cut(tmp_path):
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "BODY")
+    page.add_text_annot((300, 300), "a note")  # sticky notes are NoRotate | NoZoom
+    page.set_rotation(90)
+    path = tmp_path / "note.pdf"
+    doc.save(path)
+    assert extract_pages(str(path), [1]) == {}
+    saved = fitz.open(path)
+    assert saved[0].first_annot.flags & 16

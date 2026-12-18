@@ -82,12 +82,15 @@ def page_pdf_bytes(doc: "fitz.Document", page: int) -> bytes:
 
     A page that shows only part of what it holds (a CropBox smaller than the content: pages
     split from a 2-up scan share one content stream and differ only by CropBox) is refused:
-    the cut would still hold the other half. See `_content_outside_crop`.
+    the cut would still hold the other half. See `_content_outside_shown`.
     """
     single = fitz.open()
     try:
         single.insert_pdf(doc, from_page=page - 1, to_page=page - 1, links=False, annots=True)
-        reason = _content_outside_crop(single[0])
+        try:
+            reason = _content_outside_shown(single[0])
+        except Exception as e:  # an unexpected page shape is left out, never the whole run
+            reason = f"couldn't be checked ({type(e).__name__})"
         if reason:
             raise PageExtractError(f"Pages not cut out: page {page} {reason}", "NotCuttable")
         for xref in [x[0] for x in single[0].annot_xrefs()]:
@@ -95,6 +98,13 @@ def page_pdf_bytes(doc: "fitz.Document", page: int) -> bytes:
             flags = int(flags) if kind == "int" else 0
             if flags & 32 and not flags & 2:  # NoView: hide it, so bake leaves it out
                 single.xref_set_key(xref, "F", str(flags | 2))
+            # NoRotate keeps an annotation upright on a rotated page; baked, it would turn with
+            # the page and look different.
+            if flags & 16 and not flags & 2 and single[0].rotation:
+                raise PageExtractError(
+                    f"Pages not cut out: page {page} is rotated and has an annotation kept upright",
+                    "NotCuttable",
+                )
         single.bake(annots=True, widgets=True)
         single[0].clean_contents(sanitize=True)
         data = single.tobytes(garbage=3, deflate=True)
@@ -109,41 +119,37 @@ def page_pdf_bytes(doc: "fitz.Document", page: int) -> bytes:
 
 # Content this far past the visible area (in points) counts as another page's.
 _CROP_SLACK = 2.0
+# An image or path counts as another page's when more than this share of it lies outside.
+_OUTSIDE_SHARE = 0.1
 
 
-def _content_outside_crop(page: "fitz.Page") -> str | None:
-    """Why `page` (a disposable copy) holds content it doesn't show, or None. Checked only when
-    its CropBox is smaller than its MediaBox (otherwise nothing can lie outside what's shown).
-    MuPDF clips text, images and drawings to the CropBox, so the page is inspected with its
-    CropBox opened to the whole MediaBox, then put back."""
-    cropbox = fitz.Rect(page.cropbox)
-    if cropbox.contains(fitz.Rect(page.mediabox)):
-        return None
-    page.set_cropbox(page.mediabox)
-    try:
-        return _content_outside(page, cropbox)
-    finally:
-        page.set_cropbox(cropbox)
+def _content_outside_shown(page: "fitz.Page") -> str | None:
+    """Why `page` holds content it doesn't show, or None.
 
-
-def _content_outside(page: "fitz.Page", cropbox: "fitz.Rect") -> str | None:
-    shown = fitz.Rect(
-        cropbox.x0 - _CROP_SLACK, cropbox.y0 - _CROP_SLACK, cropbox.x1 + _CROP_SLACK, cropbox.y1 + _CROP_SLACK
-    )
-    # Text, images and drawings come back in unrotated coordinates, the CropBox's space
-    # (measured on rotated pages too).
-    for word in page.get_text("words"):
-        box = fitz.Rect(word[:4])
-        if not shown.contains(fitz.Point((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2)):
-            return "holds text outside the part of it that is shown"
-    for info in page.get_image_info():
-        box = fitz.Rect(info["bbox"])
-        if box.get_area() and (box & shown).get_area() < 0.9 * box.get_area():
-            return "holds an image extending outside the part of it that is shown"
-    for drawing in page.get_drawings():
-        box = fitz.Rect(drawing["rect"])
-        if not box.is_empty and not box.intersects(shown):
-            return "holds drawings outside the part of it that is shown"
+    A page shows only the part of its content inside its visible area (CropBox within
+    MediaBox), but its content stream holds everything drawn. Pages split from a 2-up scan
+    (by CropBox, or by MediaBox as pypdf's recipe does) share one content stream: a cut page
+    would carry the other half. get_bboxlog() lists every drawing operation unclipped,
+    relative to the visible area's top-left corner and unrotated, so each is checked against
+    that area: text outside it, or an image, path or shading lying more than a tenth outside,
+    means the page holds another page's content."""
+    shown = page.rect * page.derotation_matrix
+    width, height = abs(shown.width), abs(shown.height)
+    shown = fitz.Rect(-_CROP_SLACK, -_CROP_SLACK, width + _CROP_SLACK, height + _CROP_SLACK)
+    for kind, bbox in page.get_bboxlog():
+        if kind.startswith("clip") or kind.startswith("end") or kind.startswith("pop"):
+            continue
+        box = fitz.Rect(bbox)
+        if box.is_infinite:
+            return "draws over an unbounded area"
+        if "text" in kind:
+            centre = fitz.Point((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2)
+            if not shown.contains(centre):
+                return "holds text outside the part of it that is shown"
+            continue
+        padded = fitz.Rect(box.x0 - 0.5, box.y0 - 0.5, box.x1 + 0.5, box.y1 + 0.5)
+        if (padded & shown).get_area() < (1 - _OUTSIDE_SHARE) * padded.get_area():
+            return f"holds content ({kind}) outside the part of it that is shown"
     return None
 
 
