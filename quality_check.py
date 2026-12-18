@@ -242,10 +242,17 @@ def _surrounding_paper(pix: fitz.Pixmap, box: fitz.IRect) -> int:
     return 255 if level < 0 else level
 
 
-def _rows_with_ink_runs(mask: fitz.Pixmap) -> List[bool]:
+def _rows_with_ink_runs(mask: fitz.Pixmap, *, skip_repeats: bool = False) -> List[bool]:
     """Per row: does it cross 6+ separate ink runs (a line of print does)."""
     samples, stride, width = mask.samples, mask.stride, mask.width
-    return [len(_INK_RUN.findall(samples[y * stride:y * stride + width])) >= 6 for y in range(mask.height)]
+    rows = []
+    previous = None
+    for y in range(mask.height):
+        row = samples[y * stride:y * stride + width]
+        # A ruled grid repeats the same vertical strokes between horizontal rules.
+        rows.append((not skip_repeats or row != previous) and len(_INK_RUN.findall(row)) >= 6)
+        previous = row
+    return rows
 
 
 def _has_unread_raster(page: fitz.Page) -> bool:
@@ -488,11 +495,11 @@ def _has_pasted_scan(page: fitz.Page) -> bool:
     # Bound extra renders per dense page and require stronger evidence than
     # on sparse pages. Existing word boxes are masked before counting lines.
     candidates.sort(key=lambda i: fitz.Rect(i["bbox"]).get_area(), reverse=True)
-    return _small_image_has_text_lines(page, candidates[:2], 0.0, min_lines=4)
+    return _small_image_has_text_lines(page, candidates[:2], 0.0, min_lines=4, skip_repeats=True)
 
 
 def _small_image_has_text_lines(page: fitz.Page, images: list, page_scale: float,
-                                min_lines: int = MIN_IMAGE_TEXT_LINES) -> bool:
+                                min_lines: int = MIN_IMAGE_TEXT_LINES, *, skip_repeats: bool = False) -> bool:
     """Render each raster image under half the page on its own, sharper than
     the whole-page pass, and look for MIN_IMAGE_TEXT_LINES lines of print.
 
@@ -521,7 +528,7 @@ def _small_image_has_text_lines(page: fitz.Page, images: list, page_scale: float
         mask = _ink_mask(sample)
         if _ink_share(mask, mask.irect) > MAX_INK_SHARE:
             continue
-        if _count_text_lines(_rows_with_ink_runs(mask)) >= min_lines:
+        if _count_text_lines(_rows_with_ink_runs(mask, skip_repeats=skip_repeats)) >= min_lines:
             return True
     return False
 

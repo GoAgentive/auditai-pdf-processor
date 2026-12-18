@@ -16,6 +16,14 @@ def test_dense_page_with_pasted_statement(tmp_path, monkeypatch):
                 page.insert_image(box, pixmap=scan, keep_proportion=False)
             assert page.insert_textbox(fitz.Rect(35, 30, 570, 300), "Review this invoice carefully. " * 30,
                                        fontsize=10) >= 0
+        grid = source.new_page(width=535, height=350)
+        for x in range(10, 520, 40):
+            grid.draw_line((x, 10), (x, 330))
+        for y in range(10, 340, 30):
+            grid.draw_line((10, y), (520, y))
+        page = doc.new_page(width=612, height=792)
+        page.insert_image((35, 342, 570, 692), pixmap=grid.get_pixmap())
+        page.insert_textbox((35, 30, 570, 300), "Review this invoice carefully. " * 30, fontsize=10)
         doc.save(path)
 
     renders = []
@@ -32,4 +40,4 @@ def test_dense_page_with_pasted_statement(tmp_path, monkeypatch):
     assert passed
     assert stats["sparse_pages"] == 0
     assert stats["page_flags"] == {2: "scanned_image"}
-    assert renders == [1]
+    assert renders == [1, 4]
