@@ -155,13 +155,13 @@ _INK_TABLES = [
     for background in range(256)
 ]
 
-# Raster images smaller than half the page that the whole-page ink count
-# misses (a few lines of a pasted table, a scan shrunk to a quarter page)
+# Raster images that the whole-page ink count misses (a few lines of a
+# pasted table, a scan shrunk to a quarter page)
 # are rendered again on their own at up to this scale (216 dpi), never
 # beyond the image's own resolution, and flagged when they hold
-# MIN_IMAGE_TEXT_LINES separate lines of printed-looking ink. A signature,
-# a logo or a barcode makes one band of ink at most, a photo is mostly ink
-# against its own paper (MAX_INK_SHARE), and a table image's grid rules
+# MIN_IMAGE_TEXT_LINES separate lines of printed-looking ink. A narrow
+# single line needs more distinct strokes to rule out barcodes and logos.
+# A photo is mostly ink against its own paper (MAX_INK_SHARE). Grid rules
 # separate its lines rather than join them.
 IMAGE_REGION_RENDER_SCALE = 3.0
 MAX_IMAGE_REGION_RENDER_PIXELS = 1_000_000
@@ -314,7 +314,7 @@ def run_early_quality_check(pdf_path: str, max_words: int | None = None) -> Tupl
       special characters, encoding corruption or fragmented text.
     - no_text_layer / sparse_text: a sparse page (none / few embedded words)
       with substantial printed-looking ink its words don't cover (outlined
-      text, a smaller pasted scan, a small pasted image of 2+ lines of text).
+      text, a smaller pasted scan, or a strip of printed text).
     Ink is judged against the paper around it (see _ink_mask), so grey or
     off-white paper and uneven lighting don't hide a scan.
     Blank pages and short digital pages (cover, signature) are not flagged.
@@ -416,6 +416,7 @@ def run_early_quality_check(pdf_path: str, max_words: int | None = None) -> Tupl
                     page_flags[index + 1] = OCR_REASON_SCANNED_IMAGE
             except (RuntimeError, ValueError) as exc:
                 logger.warning("Could not inspect pasted images on page %d: %s", index + 1, exc)
+                page_flags[index + 1] = OCR_REASON_SCANNED_IMAGE
 
         for index in garbled_pages:
             page_flags.setdefault(index + 1, OCR_REASON_GARBLED_TEXT)
@@ -433,7 +434,7 @@ def _has_unread_text_ink(page: fitz.Page) -> bool:
 
     Catches what the raster check leaves: text drawn as vector outlines, and
     scans pasted smaller than half the page (the smallest ones through
-    _small_image_has_text_lines). Blank pages, solid covers, borders, logos,
+    _image_has_text_lines). Blank pages, solid covers, borders, logos,
     charts, photos, signatures and ruled tables/forms score far below the
     threshold.
     """
@@ -475,46 +476,47 @@ def _has_unread_text_ink(page: fitz.Page) -> bool:
         return True
     if _count_adjoining_ink_rows(sample) >= MIN_UNREAD_TEXT_ROW_PAIRS:
         return True
-    return _small_image_has_text_lines(page, images, scale)
+    return _image_has_text_lines(page, images, scale)
 
 
 def _has_pasted_scan(page: fitz.Page) -> bool:
-    """Inspect substantial inset images only. Preserve the fast path for
-    ordinary digital pages, logos and full-page searchable scan backgrounds.
-    """
+    """Dense pages skip _has_unread_raster, so inspect large images here too."""
     images = page.get_image_info()  # includes inline images
-    if not images or sum(i["width"] * i["height"] for i in images) > MAX_IMAGE_REGION_SOURCE_PIXELS:
+    if not images:
         return False
 
     area = page.rect.get_area()
     rotation = page.rotation_matrix
     candidates = [
         image for image in images
-        if area / 10 <= (fitz.Rect(image["bbox"]) * rotation & page.rect).get_area() < area / 2
+        if area / 10 <= (fitz.Rect(image["bbox"]) * rotation & page.rect).get_area()
     ]
+    if not candidates:
+        return False
+    # A single dense scan (e.g. a 300 dpi A4 sheet) only needs one pass.
+    # Even a clipped render can decode overlapping images in full.
+    budget = MAX_RENDER_SOURCE_PIXELS if len(candidates) == 1 else MAX_IMAGE_REGION_SOURCE_PIXELS
+    if sum(i["width"] * i["height"] for i in images) > budget:
+        return True
     # Bound extra renders per dense page and require stronger evidence than
     # on sparse pages. Existing word boxes are masked before counting lines.
     candidates.sort(key=lambda i: fitz.Rect(i["bbox"]).get_area(), reverse=True)
-    return _small_image_has_text_lines(page, candidates[:2], 0.0, min_lines=4, skip_repeats=True)
+    return _image_has_text_lines(page, candidates[:2], 0.0, dense=True)
 
 
-def _small_image_has_text_lines(page: fitz.Page, images: list, page_scale: float,
-                                min_lines: int = MIN_IMAGE_TEXT_LINES, *, skip_repeats: bool = False) -> bool:
-    """Render each raster image under half the page on its own, sharper than
-    the whole-page pass, and look for MIN_IMAGE_TEXT_LINES lines of print.
-
-    At the whole-page resolution a few lines of a small pasted image of text
-    make too few ink rows to clear MIN_UNREAD_TEXT_ROW_PAIRS.
+def _image_has_text_lines(page: fitz.Page, images: list, page_scale: float, *, dense: bool = False) -> bool:
+    """Mask native words before looking for additional lines inside each image.
+    Only sparse pages have already had their large images checked.
     """
     rotation = page.rotation_matrix
     half_page = page.rect.get_area() / 2
     candidates = []
     for image in images:
         box = fitz.Rect(image["bbox"]) * rotation & page.rect
-        if not box.is_empty and MIN_IMAGE_REGION_AREA <= box.get_area() < half_page:
+        if not box.is_empty and box.get_area() >= MIN_IMAGE_REGION_AREA and (dense or box.get_area() < half_page):
             candidates.append((box, image["width"] * image["height"]))
-    # Too much to decode again: hand the page to OCR rather than pass it.
-    if sum(source_pixels for _, source_pixels in candidates) > MAX_IMAGE_REGION_SOURCE_PIXELS:
+    # Dense pages already passed a budget check including overlapping images.
+    if not dense and sum(source_pixels for _, source_pixels in candidates) > MAX_IMAGE_REGION_SOURCE_PIXELS:
         return True
 
     for box, source_pixels in candidates:
@@ -528,8 +530,30 @@ def _small_image_has_text_lines(page: fitz.Page, images: list, page_scale: float
         mask = _ink_mask(sample)
         if _ink_share(mask, mask.irect) > MAX_INK_SHARE:
             continue
-        if _count_text_lines(_rows_with_ink_runs(mask, skip_repeats=skip_repeats)) >= min_lines:
+        min_lines = 4 if dense else MIN_IMAGE_TEXT_LINES
+        if _count_text_lines(_rows_with_ink_runs(mask, skip_repeats=dense)) >= min_lines:
             return True
+        if not dense and box.width >= 3 * box.height and _has_printed_strip(mask):
+            return True
+    return False
+
+
+def _has_printed_strip(mask: fitz.Pixmap) -> bool:
+    """One pasted line can be the only evidence. Require twice the usual
+    stroke count and changing contours across several rows. Repeated bars
+    and the few varying endpoints of a signature are weak evidence.
+    """
+    samples, stride, width = mask.samples, mask.stride, mask.width
+    previous = samples[:width]
+    hits = 0
+    for y in range(1, mask.height):
+        row = samples[y * stride:y * stride + width]
+        if row != previous and len(_INK_RUN.findall(row)) >= 12:
+            if sum(a != b for a, b in zip(previous, row)) >= 12:
+                hits += 1
+                if hits >= 4:
+                    return True
+        previous = row
     return False
 
 

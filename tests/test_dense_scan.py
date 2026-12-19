@@ -39,5 +39,50 @@ def test_dense_page_with_pasted_statement(tmp_path, monkeypatch):
     passed, stats = run_early_quality_check(str(path))
     assert passed
     assert stats["sparse_pages"] == 0
-    assert stats["page_flags"] == {2: "scanned_image"}
-    assert renders == [1, 4]
+    # The full-page image on page 4 also contains text absent from the native words.
+    assert stats["page_flags"] == {2: "scanned_image", 4: "scanned_image"}
+    assert renders == [1, 3, 4]
+
+
+def test_same_statement_below_at_and_above_half_page(tmp_path):
+    path = tmp_path / "sizes.pdf"
+    with fitz.open() as doc, fitz.open() as source:
+        sheet = source.new_page(width=540, height=520)
+        for row in range(24):
+            sheet.insert_text((20, 30 + 20 * row), f"Receivable AR-{row:03d}     EUR {1234 + row}.00")
+        scan = sheet.get_pixmap(matrix=fitz.Matrix(2, 2))
+        for height in (399, 400, 450):
+            page = doc.new_page(width=600, height=800)
+            page.insert_image((0, 300, 600, 300 + height), pixmap=scan, keep_proportion=False)
+            assert page.insert_textbox((30, 30, 570, 270), "Check the receivables schedule. " * 25) >= 0
+        # A full scan whose embedded words cover the same text should stay searchable.
+        digital = source.new_page(width=600, height=800)
+        words = "Review this account carefully. " * 30
+        assert digital.insert_textbox((30, 30, 570, 700), words) >= 0
+        page = doc.new_page(width=600, height=800)
+        page.insert_image(page.rect, pixmap=digital.get_pixmap(dpi=300, colorspace=fitz.csGRAY))
+        page.insert_textbox((30, 30, 570, 700), words, render_mode=3)
+        doc.save(path)
+
+    passed, stats = run_early_quality_check(str(path))
+    assert passed and stats["sparse_pages"] == 0
+    assert stats["page_flags"] == {1: "scanned_image", 2: "scanned_image", 3: "scanned_image"}
+
+
+def test_one_line_statement_and_barcode(tmp_path):
+    path = tmp_path / "one-line.pdf"
+    with fitz.open() as doc, fitz.open() as source:
+        strip = source.new_page(width=230, height=30)
+        strip.insert_text((8, 19), "Accounts receivable     EUR 1,234.00")
+        barcode = source.new_page(width=230, height=30)
+        for x in range(5, 225, 5):
+            barcode.draw_line((x, 6), (x, 24))
+        for image in source:
+            page = doc.new_page()
+            page.insert_image((80, 300, 310, 330), pixmap=image.get_pixmap(matrix=fitz.Matrix(2, 2)))
+        doc.new_page()
+        doc.save(path)
+
+    passed, stats = run_early_quality_check(str(path))
+    assert passed
+    assert stats["page_flags"] == {1: "no_text_layer"}
