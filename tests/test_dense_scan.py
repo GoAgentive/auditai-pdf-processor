@@ -86,3 +86,29 @@ def test_one_line_statement_and_barcode(tmp_path):
     passed, stats = run_early_quality_check(str(path))
     assert passed
     assert stats["page_flags"] == {1: "no_text_layer"}
+
+
+def test_dense_page_with_small_adjustment_schedule(tmp_path):
+    path = tmp_path / "adjustments.pdf"
+    with fitz.open() as doc, fitz.open() as source:
+        sheet = source.new_page(width=450, height=100)
+        rows = ["Westbridge late adjustments - batch 1205", "Sales tax payable    17382.69",
+                "Accrued rent payable 12693.80", "Accrued commissions  48213.07"]
+        for i, row in enumerate(rows):
+            sheet.insert_text((12, 19 + i * 23), row, fontsize=16, fontname="cour")
+        grid = source.new_page(width=450, height=100)
+        for x in range(10, 450, 30):
+            grid.draw_line((x, 5), (x, 95))
+        for y in range(5, 100, 15):
+            grid.draw_line((10, y), (430, y))
+        for image in source:
+            pix = image.get_pixmap(matrix=fitz.Matrix(3, 3))
+            for width in (404, 455, 479):
+                page = doc.new_page(width=612, height=792)
+                page.insert_image((18, 300, 18 + width, 300 + width / 4.5), pixmap=pix)
+                assert page.insert_textbox((30, 30, 570, 270), "Review the closing memo. " * 25) >= 0
+        doc.save(path)
+
+    passed, stats = run_early_quality_check(str(path))
+    assert passed and stats["sparse_pages"] == 0
+    assert stats["page_flags"] == {1: "scanned_image", 2: "scanned_image", 3: "scanned_image"}

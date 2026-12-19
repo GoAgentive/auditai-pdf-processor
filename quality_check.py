@@ -485,11 +485,14 @@ def _has_pasted_scan(page: fitz.Page) -> bool:
     if not images:
         return False
 
-    area = page.rect.get_area()
+    # A pasted adjustment can be only a few printed lines, even on a
+    # dense page. Cap the relative threshold at two square inches so
+    # that a larger sheet does not hide the very same legible schedule.
+    min_area = min(page.rect.get_area() / 10, 2 * 72 * 72)
     rotation = page.rotation_matrix
     candidates = [
         image for image in images
-        if area / 10 <= (fitz.Rect(image["bbox"]) * rotation & page.rect).get_area()
+        if min_area <= (fitz.Rect(image["bbox"]) * rotation & page.rect).get_area()
     ]
     if not candidates:
         return False
